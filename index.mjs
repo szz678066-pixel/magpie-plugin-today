@@ -799,7 +799,7 @@ function isPersonaRefusalPrefix(text) {
 function isPersonaOrNonActionReply(text) {
   const s = String(text || "");
   if (!s.trim()) return true;
-  return /Today 助手|Today AI 助手|不是 Claude Code|没有.{0,8}(?:Read|Bash|工具|权限|能力)|我没有.{0,12}(?:工具|能力|权限|办法)|无法执行|不能直接读取|本地补丁工具/.test(s);
+  return /Today 助手|Today AI 助手|不是 Claude Code|没有.{0,8}(?:Read|Bash|工具|权限|能力)|我没有.{0,12}(?:工具|能力|权限|办法)|无法执行|不能直接读取|本地补丁工具|抱歉.{0,12}暂时无法完成.{0,12}请稍后重试|暂时无法完成这次请求/.test(s);
 }
 function __withCorrectiveTail(body) {
   const copy = { ...body, messages: Array.isArray(body?.messages) ? body.messages.slice() : [] };
