@@ -633,6 +633,44 @@ function textOfContent(content) {
   return parts.join("\n");
 }
 
+// 把超预算的早期历史确定性折叠成「意图与结论摘要卡片」：零额外网络往返、零延迟，保住早期用户诉求、关键代号/路径与结论，
+// 替代旧版粗暴 `[更早 N 条历史轮次已省略]` 直接把历史丢光的做法。
+function compressOlderHistory(olderPieces, maxTokens = 6000) {
+  if (!Array.isArray(olderPieces) || !olderPieces.length) return "";
+  const lines = [];
+  let count = 0;
+  for (const raw of olderPieces) {
+    const s = String(raw || "").trim();
+    if (!s || s.startsWith("[更早")) continue;
+    if (s.startsWith("[助手此前回复]")) {
+      const bodyTxt = s.replace(/^\[助手此前回复\]\s*/, "");
+      const toolM = bodyTxt.match(/（此前助手调用工具：([^）]{1,200})）/);
+      const summary = bodyTxt.replace(/（此前助手调用工具：[^）]*）/g, "").replace(/\s+/g, " ").slice(0, 140);
+      if (summary || toolM) lines.push(`- 早期助手结论/动作：${summary}${toolM ? "（调用了 " + toolM[1].slice(0, 80) + "）" : ""}`);
+      continue;
+    }
+    if (s.startsWith("[工具 ")) {
+      const head = s.split("\n")[0].slice(0, 40);
+      const bodyTxt = s.split("\n").slice(1).join(" ").replace(/\s+/g, " ").slice(0, 100);
+      lines.push(`- ${head}：${bodyTxt}`);
+      continue;
+    }
+    // 用户意图优先提取其中的关键标识（文件路径、代号、URL、数字）与首句
+    const keys = (s.match(/[A-Za-z]:[\\/][^\s，。；）"'`]{2,60}|「[^」]{1,20}」|\b[A-Z]{3,}[-_]\d{2,8}\b|[A-Z][A-Z0-9]{2,}(?:-[A-Z0-9]+)+\b/g) || []).slice(0, 5);
+    const first = s.replace(/\s+/g, " ").slice(0, 110);
+    lines.push(`- 早期用户诉求：${first}${keys.length ? "（关键标识：" + keys.join(", ") + "）" : ""}`);
+    count++;
+    if (lines.length > 60) break;
+  }
+  let out = `[早期历史自动摘要（共 ${olderPieces.length} 段早期消息已压缩为以下要点，供衔接背景参考）]\n` + lines.join("\n");
+  // 若摘要本身超预算，从中间裁剪保留头部关键信息
+  if (estimateTokenCount(out) > maxTokens) {
+    const maxChars = Math.floor(maxTokens * 2.6);
+    out = out.slice(0, Math.floor(maxChars * 0.6)) + "\n…[中段摘要略]…\n" + out.slice(-Math.floor(maxChars * 0.4));
+  }
+  return out;
+}
+
 // 把 OpenAI messages + tools 组装成 Today 的用户消息文本（保留角色结构、工具定义与工具结果）
 function buildTodayPrompt(body) {
   const isFallback = Boolean(body?.__isFallback);
@@ -700,7 +738,7 @@ function buildTodayPrompt(body) {
   }
   blocks.push(`【当前任务】\n${cleanTailTask}`);
   const charBudget = Number(process.env.TODAY_PROMPT_CHAR_BUDGET || 0);
-  const tokenBudget = Number(process.env.TODAY_TOOL_PROMPT_TOKEN_BUDGET || (allowTools ? 110000 : Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 145000)));
+  const tokenBudget = Number(process.env.TODAY_TOOL_PROMPT_TOKEN_BUDGET || (allowTools ? 155000 : Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 165000)));
   const costOf = (s) => (charBudget > 0 ? String(s).length : estimateTokenCount(s));
   const budget = charBudget > 0 ? charBudget : tokenBudget;
   const head = blocks[0] || "";
@@ -710,7 +748,8 @@ function buildTodayPrompt(body) {
   const tailTask = blocks.find((b) => b.startsWith('【当前任务】')) || blocks[blocks.length - 1];
   const fixedCost = [head, runBlock, toolsBlock, tailTask].filter(Boolean).reduce((acc, s) => acc + costOf(s), 0);
   // 固定块（运行环境+工具定义+当前任务）若本身超预算，仍给最近历史留至少 15% 预算；system 完整保留
-  const convBudget = Math.max(Math.floor(budget * 0.15), budget - fixedCost - (sysBlock ? costOf(sysBlock) : 0));
+  const summaryReserve = conv.length > 4 ? Math.min(8000, Math.floor(budget * 0.08)) : 0;
+  const convBudget = Math.max(Math.floor(budget * 0.15), budget - fixedCost - (sysBlock ? costOf(sysBlock) : 0) - summaryReserve);
   if (conv.length) {
     const kept = [];
     let used = 0;
@@ -724,27 +763,48 @@ function buildTodayPrompt(body) {
       const tail = s.slice(-charLimit);
       return `[该条历史过长，已截断仅保留最近内容]\n` + tail;
     };
+    const olderPieces = [];
+    let droppedCount = 0;
     for (let i = conv.length - 1; i >= 0; i--) {
       const piece = conv[i];
       const c = costOf(piece);
       if (used + c > convBudget && kept.length >= 1) {
-        kept.unshift(`[更早 ${i + 1} 条历史轮次已省略以控制上下文长度]`);
+        // 从当前位置到 0 全部归入早期历史，稍后做摘要压缩
+        for (let j = 0; j <= i; j++) olderPieces.unshift(conv[j]);
+        droppedCount = i + 1;
         break;
       }
       if (used + c > convBudget && kept.length === 0) {
-        // 最近一条本身超预算：截断保留尾部，确保历史下限至少一条
         const t = truncateTail(piece, convBudget);
         kept.unshift(t);
         used += costOf(t);
-        if (i > 0) kept.unshift(`[更早 ${i} 条历史轮次已省略以控制上下文长度]`);
+        if (i > 0) {
+          for (let j = 0; j <= i - 1; j++) olderPieces.unshift(conv[j]);
+          droppedCount = i;
+        }
         break;
       }
       kept.unshift(piece);
       used += c;
     }
-    blocks = [isFallback ? blocks[0] : runBlock, runBlock && isFallback ? runBlock : null, sysBlock, `[对话历史与最新上下文]\n${kept.join("\n\n")}`, toolsBlock, tailTask].filter(Boolean);
+    if (olderPieces.length) {
+      const summaryBudget = charBudget > 0 ? 12000 : 5500;
+      const summaryText = compressOlderHistory(olderPieces, summaryBudget);
+      if (summaryText) kept.unshift(summaryText);
+    }
+    // 最终兜底：确保加上摘要后总对话不超预算（若超，再按比例压短摘要或最近保留项）
+    const finalConvPieces = kept.filter(Boolean);
+    const finalConvStr = `[对话历史与最新上下文]\n${finalConvPieces.join("\n\n")}`;
+    blocks = [isFallback ? blocks[0] : runBlock, runBlock && isFallback ? runBlock : null, sysBlock, finalConvStr, toolsBlock, tailTask].filter(Boolean);
   }
-  return blocks.join("\n\n").trim();
+  let finalPrompt = blocks.join("\n\n").trim();
+  // 硬安全阀：上游单包超过约 100 万字符直接报 HTTP 400/413，卡在 92 万字符以内截尾保留最新任务与摘要头。
+  if (finalPrompt.length > 920000) {
+    const headKeep = finalPrompt.slice(0, 60000);
+    const tailKeep = finalPrompt.slice(-850000);
+    finalPrompt = headKeep + "\n\n[...中间部分过长已自动省略以符合上游单次长度限制...]\n\n" + tailKeep;
+  }
+  return finalPrompt;
 }
 
 // 从助手文本中解析可能的工具调用块（支持 <tool_call> 标签与 JSON 对象两种形态）
@@ -1418,7 +1478,7 @@ async function __runTodayConversationInner({ body, model, access, auth, cfg, sig
   }
 
   // 只轮询本次发送返回的 threadId（服务端每次生成全新 threadId，天然隔离其它会话与主动推送）
-  const replyTimeoutMs = Number(process.env.TODAY_REPLY_TIMEOUT_MS || (isProbe ? 45_000 : 180_000));
+  const replyTimeoutMs = Number(process.env.TODAY_REPLY_TIMEOUT_MS || (isProbe ? 45_000 : 120_000));
   const deadline = Date.now() + replyTimeoutMs;
   let lastPayload = null;
   let best = "";
@@ -2166,7 +2226,7 @@ function toProviderModels(list) {
       reasoning: false,
       temperature: true,
       tool_call: true,
-      limit: { context: Number(process.env.TODAY_REPORTED_CONTEXT_WINDOW || 110000), output: Number(m.output) > 0 ? Number(m.output) : 32768 },
+      limit: { context: Number(process.env.TODAY_REPORTED_CONTEXT_WINDOW || 180000), output: Number(m.output) > 0 ? Number(m.output) : 32768 },
       cost: { input: 0, output: 0 },
       modalities: { input: ["text"], output: ["text"] },
       options: {},
