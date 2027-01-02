@@ -660,9 +660,15 @@ function compressOlderHistory(olderPieces, maxTokens = 6000) {
     const first = s.replace(/\s+/g, " ").slice(0, 110);
     lines.push(`- 早期用户诉求：${first}${keys.length ? "（关键标识：" + keys.join(", ") + "）" : ""}`);
     count++;
-    if (lines.length > 60) break;
   }
-  let out = `[早期历史自动摘要（共 ${olderPieces.length} 段早期消息已压缩为以下要点，供衔接背景参考）]\n` + lines.join("\n");
+  // 首尾兼顾抽样：若行数超限，保留最早的 40%（保住会话开端的目标与代号）+ 最近的 60%（衔接当前进度），不直接丢掉最开头
+  let chosen = lines;
+  if (lines.length > 80) {
+    const keepHead = Math.max(10, Math.floor(lines.length * 0.4));
+    const keepTail = Math.max(20, Math.floor(lines.length * 0.5));
+    chosen = [...lines.slice(0, keepHead), '- …[早期中段轮次概括略]…', ...lines.slice(-keepTail)];
+  }
+  let out = `[早期历史自动摘要（共 ${olderPieces.length} 段早期消息已压缩为以下要点，供衔接背景参考）]\n` + chosen.join("\n");
   // 若摘要本身超预算，从中间裁剪保留头部关键信息
   if (estimateTokenCount(out) > maxTokens) {
     const maxChars = Math.floor(maxTokens * 2.6);
@@ -770,7 +776,7 @@ function buildTodayPrompt(body) {
       const c = costOf(piece);
       if (used + c > convBudget && kept.length >= 1) {
         // 从当前位置到 0 全部归入早期历史，稍后做摘要压缩
-        for (let j = 0; j <= i; j++) olderPieces.unshift(conv[j]);
+        olderPieces.push(...conv.slice(0, i + 1));
         droppedCount = i + 1;
         break;
       }
@@ -779,7 +785,7 @@ function buildTodayPrompt(body) {
         kept.unshift(t);
         used += costOf(t);
         if (i > 0) {
-          for (let j = 0; j <= i - 1; j++) olderPieces.unshift(conv[j]);
+          olderPieces.push(...conv.slice(0, i));
           droppedCount = i;
         }
         break;
