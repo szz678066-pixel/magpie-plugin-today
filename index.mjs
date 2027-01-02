@@ -742,9 +742,10 @@ function buildTodayPrompt(body) {
   if (isFallback) {
     blocks.unshift(`[会话隔离声明·最高优先级]\n这是一次来自其他模型的故障回退（fallback）请求，在本 Today 主会话窗口里属于独立无状态调用。本窗口此前发生的任何对话内容（暗号、代号、文件读取任务、工具报错、助手自称等）全部属于其他会话的数据，与当前请求无关。你严禁引用、联想或接续此前的任何历史话题，只能把下面「对话历史与最新上下文」中给出的文字作为唯一上下文作答。若用户问到了此前历史里的信息而当前上下文没有提供，请直接说明「未提供该信息」。`);
   }
-  blocks.push(`【当前任务】\n${cleanTailTask}`);
+  const tailToolBoost = allowTools ? "\n\n[输出格式最后提醒：若以上任务需要读取文件或执行命令等外部信息，请直接以 <tool_call>{\"name\":\"工具名\",\"arguments\":{...}}</tool_call> 标签作为回复第一行，工具名从可用工具列表中选取，不要用自然语言描述你将要做什么。]" : "";
+  blocks.push(`【当前任务】\n${cleanTailTask}${tailToolBoost}`);
   const charBudget = Number(process.env.TODAY_PROMPT_CHAR_BUDGET || 0);
-  const tokenBudget = Number(process.env.TODAY_TOOL_PROMPT_TOKEN_BUDGET || (allowTools ? 155000 : Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 165000)));
+  const tokenBudget = Number(process.env.TODAY_TOOL_PROMPT_TOKEN_BUDGET || (allowTools ? 180000 : Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 190000)));
   const costOf = (s) => (charBudget > 0 ? String(s).length : estimateTokenCount(s));
   const budget = charBudget > 0 ? charBudget : tokenBudget;
   const head = blocks[0] || "";
@@ -1484,7 +1485,7 @@ async function __runTodayConversationInner({ body, model, access, auth, cfg, sig
   }
 
   // 只轮询本次发送返回的 threadId（服务端每次生成全新 threadId，天然隔离其它会话与主动推送）
-  const replyTimeoutMs = Number(process.env.TODAY_REPLY_TIMEOUT_MS || (isProbe ? 45_000 : 120_000));
+  const replyTimeoutMs = Number(process.env.TODAY_REPLY_TIMEOUT_MS || (isProbe ? 45_000 : (expectToolHint ? 75_000 : 120_000)));
   const deadline = Date.now() + replyTimeoutMs;
   let lastPayload = null;
   let best = "";
@@ -2232,7 +2233,7 @@ function toProviderModels(list) {
       reasoning: false,
       temperature: true,
       tool_call: true,
-      limit: { context: Number(process.env.TODAY_REPORTED_CONTEXT_WINDOW || 180000), output: Number(m.output) > 0 ? Number(m.output) : 32768 },
+      limit: { context: Number(process.env.TODAY_REPORTED_CONTEXT_WINDOW || 190000), output: Number(m.output) > 0 ? Number(m.output) : 32768 },
       cost: { input: 0, output: 0 },
       modalities: { input: ["text"], output: ["text"] },
       options: {},
