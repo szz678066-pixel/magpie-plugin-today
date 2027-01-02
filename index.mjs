@@ -700,7 +700,7 @@ function buildTodayPrompt(body) {
   }
   blocks.push(`【当前任务】\n${cleanTailTask}`);
   const charBudget = Number(process.env.TODAY_PROMPT_CHAR_BUDGET || 0);
-  const tokenBudget = Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 145000);
+  const tokenBudget = Number(process.env.TODAY_TOOL_PROMPT_TOKEN_BUDGET || (allowTools ? 110000 : Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 145000)));
   const costOf = (s) => (charBudget > 0 ? String(s).length : estimateTokenCount(s));
   const budget = charBudget > 0 ? charBudget : tokenBudget;
   const head = blocks[0] || "";
@@ -851,6 +851,15 @@ function __withCorrectiveTail(body, extraHint = "") {
   });
   return copy;
 }
+function __toolCorrectionMaxRounds() {
+  const n = Number(process.env.TODAY_TOOL_CORRECTION_MAX_ROUNDS || 1);
+  return Number.isFinite(n) ? Math.max(0, Math.min(2, Math.floor(n))) : 1;
+}
+function __toolCorrectionDelayMs() {
+  const base = Number(process.env.TODAY_TOOL_CORRECTION_DELAY_MS || 400);
+  return Math.max(0, Math.min(3000, base)) + Math.floor(Math.random() * 300);
+}
+
 // ── 思考标签剥离（v1.0.28）──
 // Today 模型常把内部推理混在正文里（英文计划 + </think>），直接吐给客户端会被当成最终回复。
 function stripThinkTags(raw) {
@@ -1252,6 +1261,43 @@ function __todayIsServed(id) {
   return true;
 }
 const __todayConvQueues = new Map();
+// v1.0.31 速率治理：账号最小间隔 + 本地冷却台账，避免并发=1 之后出现「0 间隔连发」和「429 后每 10 秒回撞」
+const __todayLastEndAt = new Map();     // key -> 上一轮结束时间戳
+const __todayCooldownUntil = new Map(); // key -> 冷却截止 ms 时间戳
+const __todayMinGapMs = () => Math.max(0, Number(process.env.TODAY_MIN_GAP_MS ?? 2000));
+function __todayKeyOf(auth, access) {
+  return String(auth?.uid || auth?.accountId || auth?.email || access || "anon").slice(-40);
+}
+function __todayCooldownRemainingMs(key) {
+  const until = __todayCooldownUntil.get(key) || 0;
+  const rem = until - Date.now();
+  if (rem <= 0) { if (until) __todayCooldownUntil.delete(key); return 0; }
+  return rem;
+}
+function __todaySetCooldown(key, seconds, reason) {
+  const sec = Math.max(1, Math.min(3600, Math.ceil(Number(seconds) || 30)));
+  const until = Date.now() + sec * 1000;
+  if (until > (__todayCooldownUntil.get(key) || 0)) {
+    __todayCooldownUntil.set(key, until);
+    try { console.error(`[today] cooldown set ${sec}s key=${key.slice(0, 8)}… reason=${String(reason || "").slice(0, 40)}`); } catch {}
+  }
+}
+/** 从上游错误对象推导应告知网关的 Retry-After（秒）。 */
+function __todayRetryAfterSec(e) {
+  if (e?.retryAfterSec > 0) return Math.ceil(e.retryAfterSec);
+  const msg = String(e?.message || "");
+  if (/本周期套餐额度已用尽|额度已用尽/.test(msg)) return 600;
+  if (Number(e?.status) === 429) return 60;
+  return null;
+}
+function sleepSignalToday(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(makeUpstreamError("请求已取消", 499)); return; }
+    const t = setTimeout(() => { signal?.removeEventListener?.("abort", onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(t); reject(makeUpstreamError("请求已取消", 499)); };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
 // 发送消息并轮询直至回复完成；onDelta(累积全文) 回调用于流式增量推送
 async function __runTodayConversationInner({ body, model, access, auth, cfg, signal, onDelta, isProbe, expectToolHint = false, expectToolNames = null }) {
   const prompt = buildTodayPrompt(body);
@@ -1308,9 +1354,14 @@ async function __runTodayConversationInner({ body, model, access, auth, cfg, sig
       }
     } catch {}
     if (progress !== null && progress >= 100) {
-      throw makeUpstreamError("Today 本周期套餐额度已用尽（HTTP 429），请切换账号或等待重置", 429, rawText);
+      const eq = makeUpstreamError("Today 本周期套餐额度已用尽（HTTP 429），请切换账号或等待重置", 429, rawText, "quota_exhausted");
+      eq.retryAfterSec = 600;
+      throw eq;
     }
-    throw makeUpstreamError(`Today 当前账号暂被限流或额度受限（HTTP 429，progress=${progress ?? "unknown"}），建议切换账号`, 429, rawText);
+    const raRaw = Number(sendRes.headers?.get?.("retry-after") || 0);
+    const er = makeUpstreamError(`Today 当前账号暂被限流或额度受限（HTTP 429，progress=${progress ?? "unknown"}），建议切换账号`, 429, rawText, "rate_limited");
+    er.retryAfterSec = raRaw > 0 ? Math.min(raRaw, 600) : 60;
+    throw er;
   }
 
   if (sendRes.status === 401) {
@@ -1550,7 +1601,14 @@ async function __runTodayConversationInner({ body, model, access, auth, cfg, sig
 }
 
 async function runTodayConversation(args) {
-  const key = String(args?.auth?.uid || args?.auth?.accountId || args?.auth?.email || args?.access || "anon").slice(-40);
+  const key = __todayKeyOf(args?.auth, args?.access);
+  // 本地冷却期内的请求直接短路，不再打上游
+  const remCd = __todayCooldownRemainingMs(key);
+  if (remCd > 0) {
+    const e = makeUpstreamError(`Today 本地冷却中（还需 ${Math.ceil(remCd / 1000)} 秒），请稍后重试`, 429, "", "local_cooldown");
+    e.retryAfterSec = Math.ceil(remCd / 1000);
+    throw e;
+  }
   const prev = __todayConvQueues.get(key) || Promise.resolve();
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
@@ -1559,15 +1617,26 @@ async function runTodayConversation(args) {
   const releaseOnce = () => {
     if (released) return;
     released = true;
+    __todayLastEndAt.set(key, Date.now());
     release();
     if (__todayConvQueues.get(key) === gate) __todayConvQueues.delete(key);
   };
   await prev.catch(() => {});
   try {
-    // 排队期间已被调用方取消的请求绝不再向上游发消息（避免取消后白扣额度/占号）
+    // 排队期间已被取消的请求不再发往上游
     if (args?.signal?.aborted) throw makeUpstreamError("请求已取消", 499);
-    // 整轮对话（切模型 → 发送 → 轮询收完回复）按账号串行：Today 上游同账号并发发多条消息时只回复最后一条，
-    // 先发的会被丢弃/永不回复；必须等这一轮收完再放下一轮进来。
+    // 最小间隔：与上一轮结束时间拉开至少 MIN_GAP（可取消）
+    const lastEnd = __todayLastEndAt.get(key) || 0;
+    const waitGap = __todayMinGapMs() - (Date.now() - lastEnd);
+    if (waitGap > 0) await sleepSignalToday(waitGap, args?.signal);
+    // 进入实际执行前再查一次冷却（排队期间可能有别的请求写入了冷却）
+    const remCd2 = __todayCooldownRemainingMs(key);
+    if (remCd2 > 0) {
+      const e = makeUpstreamError(`Today 本地冷却中（还需 ${Math.ceil(remCd2 / 1000)} 秒），请稍后重试`, 429, "", "local_cooldown");
+      e.retryAfterSec = Math.ceil(remCd2 / 1000);
+      throw e;
+    }
+    // 整轮对话（切模型 → 发送 → 轮询收完回复）按账号串行
     return await __runTodayConversationInner({ ...args });
   } finally {
     releaseOnce();
@@ -2097,7 +2166,7 @@ function toProviderModels(list) {
       reasoning: false,
       temperature: true,
       tool_call: true,
-      limit: { context: Number(m.contextWindow || 200000), output: Number(m.output) > 0 ? Number(m.output) : 32768 },
+      limit: { context: Number(process.env.TODAY_REPORTED_CONTEXT_WINDOW || 110000), output: Number(m.output) > 0 ? Number(m.output) : 32768 },
       cost: { input: 0, output: 0 },
       modalities: { input: ["text"], output: ["text"] },
       options: {},
@@ -3021,21 +3090,19 @@ export async function TodayPlugin(input = {}, options = {}) {
                       let result = await runWith(track, body);
                       const lastRoleS = [...(body.messages || [])].reverse().find((m) => m && m.role !== "system" && m.role !== "developer")?.role;
                       const canRetryTools = effToolChoice !== "none" && allowedNames && allowedNames.size > 0;
-                      // 工具结果刚回传时（lastRoleS==='tool'），若模型仍只回「让我来看看」等空头承诺，同样允许纠正（上限 2 次，死循环保护）
+                      // 工具结果刚回传时（lastRoleS==='tool'），若模型仍只回「让我来看看」等空头承诺，允许纠正（默认 1 轮防请求放大）
                       let curBody = body;
-                      for (let round = 0; round < 2 && canRetryTools && !emitted; round++) {
-                        if (round > 0) await sleepSignal(1200, undefined);
+                      const maxToolRounds = __toolCorrectionMaxRounds();
+                      for (let round = 0; round < maxToolRounds && canRetryTools && !emitted; round++) {
                         const chk = extractToolCalls(result?.text || "", allowedNames);
                         const cleanT = stripThinkTags(result?.text || "").trim();
-                        if (chk.toolCalls) break; // 已产出合法工具调用，结束
-                        // 已在工具轮次后且模型给出了非空真实内容（不是空话/拒答），允许作为正文结束
+                        if (chk.toolCalls) break;
                         const badReply = isNonActionFinalReply(chk.content || cleanT);
                         if (!badReply) break;
-                        if (lastRoleS === "tool" && !isNonActionFinalReply(chk.content || cleanT)) break;
                         __todayWarn(`流式工具模式第 ${round + 1} 次纠正重试：模型未产出工具调用而是空话/拒答`);
                         try {
                           curBody = __withCorrectiveTail(curBody);
-                          await sleepSignal(1200, undefined); // 留 1.2s 间隔，避开上游把两条相邻消息合并进同一轮
+                          await sleepSignal(__toolCorrectionDelayMs(), undefined);
                           result = await runWith(track, curBody);
                         } catch (retryErr) {
                           if (retryErr?.status === 499) throw retryErr;
@@ -3083,15 +3150,15 @@ export async function TodayPlugin(input = {}, options = {}) {
               const lastRoleNS = [...(body.messages || [])].reverse().find((m) => m && m.role !== "system" && m.role !== "developer")?.role;
               const canRetryNS = !tcNoneNS && allowedNames && allowedNames.size > 0;
               let curBodyNS = body;
-              for (let round = 0; round < 2 && canRetryNS; round++) {
+              const maxToolRoundsNS = __toolCorrectionMaxRounds();
+              for (let round = 0; round < maxToolRoundsNS && canRetryNS; round++) {
                 const firstCheck = extractToolCalls(result?.text || "", allowedNames);
                 if (firstCheck.toolCalls) break;
                 const cleanNS = stripThinkTags(result?.text || "").trim(); if (!isNonActionFinalReply(cleanNS)) break;
-                // 工具轮次后的剩余文本已在上面通过 isNonActionFinalReply 检查
                 __todayWarn(`非流式工具模式第 ${round + 1} 次纠正重试：模型未产出工具调用而是空话/拒答`);
                 try {
                   curBodyNS = __withCorrectiveTail(curBodyNS);
-                  await sleepSignal(1200, undefined);
+                  await sleepSignal(__toolCorrectionDelayMs(), undefined);
                   result = await runOnce(activeCred, curBodyNS);
                 } catch (retryErr) {
                   if (retryErr?.status === 499) throw retryErr;
@@ -3109,7 +3176,15 @@ export async function TodayPlugin(input = {}, options = {}) {
             } catch (e) {
               const st = Number(e?.status || 502);
               const signIn = e?.expired || st === 401 ? "expired" : "kept";
-              return jsonErrorResponse(st >= 400 && st < 600 ? st : 502, e?.message || String(e), signIn, st === 429 ? "10" : (st === 503 ? "10" : null), e?.code || e?.upstreamCode || null);
+              const raSec = (st === 429 || st === 503) ? __todayRetryAfterSec(e) : null;
+              if (st === 429 || st === 503) {
+                try {
+                  const credObj = (typeof activeCred !== "undefined" && activeCred) ? activeCred : (typeof cred !== "undefined" ? cred : null);
+                  const cdKey = __todayKeyOf(credObj?.auth || credObj?.metadata || {}, credObj?.access || "");
+                  __todaySetCooldown(cdKey, st === 429 ? raSec : Math.min(raSec || 10, 30), e?.code || e?.upstreamCode || st);
+                } catch {}
+              }
+              return jsonErrorResponse(st >= 400 && st < 600 ? st : 502, e?.message || String(e), signIn, raSec ? String(raSec) : null, e?.code || e?.upstreamCode || null);
             }
           },
         };
@@ -3149,6 +3224,8 @@ export const _internal = {
   isNonActionFinalReply,
   stripThinkTags,
   stripThinkForStream,
+  __toolCorrectionMaxRounds,
+  __toolCorrectionDelayMs,
   __withCorrectiveTail,
   isPersonaOrNonActionReply,
   isPersonaRefusalPrefix,
@@ -3174,4 +3251,5 @@ export const _internal = {
   chromeWebLoginMethod,
   desktopImportMethod,
   pasteCredentialMethod,
+  __todayRetryAfterSec, __todaySetCooldown, __todayCooldownRemainingMs, __todayKeyOf,
 };

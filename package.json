@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-today",
-  "version": "1.0.29",
+  "version": "1.0.32",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
