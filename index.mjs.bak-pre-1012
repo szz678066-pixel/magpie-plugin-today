@@ -1,0 +1,2174 @@
+// magpie-plugin-today — Today AI（todayai.cn / today.ai）Magpie/OpenCode 1.x 供应商插件
+// 完全自研：协议依据 Today 官方桌面端公开 OAuth 流程与开源逆向研究独立实现。
+// 全程零第三方运行时依赖；登录只自开独立 Google Chrome（chrome.exe），绝不使用 Edge 或系统默认浏览器。
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import crypto from "node:crypto";
+import { launchChromeWindow, runChromeLogin } from "./chrome-login.mjs";
+
+const PROVIDER_ID = "today";
+const PROVIDER_NAME = "Today AI";
+
+// 区域配置：国内区与国际区（Better Auth + OAuth2 PKCE + audience 资源指示符）
+const REGIONS = {
+  cn: {
+    region: "cn",
+    authBaseUrl: "https://auth.todayai.cn",
+    apiBaseUrl: "https://api.todayai.cn",
+    webOrigin: "https://todayai.cn",
+    audience: "https://api.todayai.cn",
+    // 官方 CLI 桌面端公开的 OAuth client_id（授权码与刷新均使用它；refreshCredential 必须用此 client 换票）
+    oauthClientId: "today-cli-ticket-prod-cn-v1",
+    // 网页 OAuth2 客户端（若走浏览器网页授权码回跳时使用）
+    webOauthClientId: "Bh2VwEojzfuJw4kBGuLQf3wxGEoupUnx",
+    oauthRedirectUri: "today-connector://auth/callback",
+  },
+  oversea: {
+    region: "oversea",
+    authBaseUrl: "https://auth.today.ai",
+    apiBaseUrl: "https://api.today.ai",
+    webOrigin: "https://today.ai",
+    audience: "https://api.today.ai",
+    oauthClientId: "today-cli-ticket-prod-v1",
+    webOauthClientId: "Bh2VwEojzfuJw4kBGuLQf3wxGEoupUnx",
+    oauthRedirectUri: "today-connector://auth/callback",
+  },
+};
+
+const OAUTH_SCOPE = "openid profile email offline_access";
+const EXPIRY_SKEW_MS = 30_000;
+const DEFAULT_ACCESS_TTL_S = 3600;
+const REFRESH_LEAD_MS = 120_000;
+const CLIENT_PLATFORM_HEADER = "windows-client";
+const APP_VERSION_HEADER = "1.24.0";
+const API_ACCEPT_LANGUAGE = "zh-CN";
+const API_TIMEZONE = "Asia/Shanghai";
+
+// 状态与单飞缓存目录（默认落 D:/MagpieData/today，可用环境变量覆盖供沙箱测试）
+function dataDir() {
+  const d = process.env.MAGPIE_TODAY_DATA_DIR || "D:/MagpieData/today";
+  try { fs.mkdirSync(d, { recursive: true }); } catch {}
+  return d;
+}
+
+// 北京时间次日 00:20（ISO 字符串）：用于 checkin 的下次询问时间（本包不挂假 checkin，保留工具函数供内部测试）
+function nextBeijingEarlyMorning(hour = 0, minute = 20) {
+  const now = Date.now();
+  const bjOffset = 8 * 3600_000;
+  const dayMs = 24 * 3600_000;
+  const bj = now + bjOffset;
+  const curDayStartBj = Math.floor(bj / dayMs) * dayMs;
+  let targetBj = curDayStartBj + hour * 3600_000 + minute * 60_000;
+  if (targetBj <= bj) targetBj += dayMs;
+  return new Date(targetBj - bjOffset).toISOString();
+}
+
+// 错误构造：附带 HTTP 状态码；401 与明确凭证失效业务码才允许 expired=true
+function makeUpstreamError(message, status, body, code) {
+  const err = new Error(message);
+  err.status = status;
+  err.upstreamCode = code;
+  err.upstreamBody = typeof body === "string" ? body.slice(0, 400) : "";
+  return err;
+}
+
+// 判断是否「明确的凭证失效」：仅 401，或业务码明确指向 invalid_grant / 凭证过期/撤销
+function isTokenRefused(status, bodyText, payload) {
+  if (status === 401) return true;
+  const code = String(payload?.code ?? payload?.error ?? "").toLowerCase();
+  const msg = `${code} ${payload?.message ?? ""} ${typeof bodyText === "string" ? bodyText.slice(0, 200) : ""}`.toLowerCase();
+  if (/invalid_grant|refresh_token.*(expired|invalid|revoked)|refresh.*credential.*(invalid|expired)|token.*revoked|session.*expired|凭证已失效|登录已过期/.test(msg)) {
+    // 明确排除限流、风控、权限不足（这些即使文案带 token 字样也不标过期）
+    if (status === 403 || status === 429 || status >= 500) return false;
+    return status === 400 || status === 401;
+  }
+  return false;
+}
+
+// 把 HTTP 状态转成带 signIn 标记的错误：401/明确失效 => expired；403/429/5xx/网络超时 => kept
+function signInAwareError(err) {
+  const wrapped = Object.assign(new Error(err?.message || String(err)), {
+    signIn: err?.expired ? "expired" : "kept",
+    status: err?.status || 502,
+  });
+  return wrapped;
+}
+
+// base64url 编解码（兼容 Node 与 Bun）
+function b64url(buf) {
+  return Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function fromB64url(s) {
+  const t = String(s || "").replace(/-/g, "+").replace(/_/g, "/");
+  return Buffer.from(t + "=".repeat((4 - (t.length % 4)) % 4), "base64");
+}
+function jwtExpiresAtMs(token, fallbackMs) {
+  try {
+    const parts = String(token || "").split(".");
+    if (parts.length < 2) return fallbackMs;
+    const payload = JSON.parse(fromB64url(parts[1]).toString("utf8"));
+    if (typeof payload?.exp === "number" && Number.isFinite(payload.exp)) return payload.exp * 1000;
+  } catch {}
+  return fallbackMs;
+}
+
+// 规范化粘贴的 token（去掉 Bearer 前缀、引号与首尾空白）
+function bareToken(v) {
+  let s = String(v ?? "").trim();
+  if (!s) return "";
+  s = s.replace(/^['"]|['"]$/g, "").trim();
+  s = s.replace(/^bearer\s+/i, "").trim();
+  return s;
+}
+
+// 从 Cookie 字符串或 CDP cookieMap 中提取 session_token（含 __Secure- 前缀）
+function extractSessionToken(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  if (s.startsWith("{")) {
+    try {
+      const j = JSON.parse(s);
+      if (j && typeof j === "object") {
+        for (const k of Object.keys(j)) {
+          if (/session_token$/i.test(k) && j[k]) return String(j[k]);
+        }
+      }
+    } catch {}
+  }
+  if (!s.includes("=")) return s;
+  for (const part of s.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (/session_token$/i.test(k) && v) return v;
+  }
+  return s;
+}
+
+// 带超时的 fetch 封装（独立命名，方便测试时 mock globalThis.fetch）
+async function fetchWithTimeout(url, init = {}, timeoutMs = 25_000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error("请求超时")), timeoutMs);
+  try {
+    const external = init.signal;
+    if (external) {
+      if (external.aborted) ctrl.abort(external.reason);
+      else external.addEventListener("abort", () => ctrl.abort(external.reason), { once: true });
+    }
+    return await globalThis.fetch(url, { ...init, signal: ctrl.signal, redirect: "manual" });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function apiHeaders(access, cfg, extra = {}) {
+  const c = cfg || REGIONS.cn;
+  return {
+    Accept: "application/json",
+    ...(access ? { Authorization: `Bearer ${access}` } : {}),
+    Origin: c.webOrigin,
+    "X-Client-Platform": CLIENT_PLATFORM_HEADER,
+    "X-App-Version": APP_VERSION_HEADER,
+    "Accept-Language": API_ACCEPT_LANGUAGE,
+    "X-Timezone": API_TIMEZONE,
+    ...extra,
+  };
+}
+
+// 新手引导缓存与模型切换缓存（纯内存，进程内共享）
+const onboardingCache = new Map(); // key -> { state: "done" | "fail", at }
+const onboardingInflight = new Map();
+const onboardingActivatedAt = new Map(); // access.slice(-16) -> ms
+const switchModelCache = new Map(); // access.slice(-16)|model -> { at }
+
+async function ensureOnboardingDone(credOrAccess, cfg) {
+  const isObj = credOrAccess && typeof credOrAccess === "object";
+  const access = isObj ? String(credOrAccess.access || "") : String(credOrAccess || "");
+  const effCfg = (isObj && credOrAccess.cfg) || cfg || REGIONS.cn;
+  if (!access) return false;
+  const uid = isObj ? String(credOrAccess.uid || "") : "";
+  const cacheKey = effCfg.apiBaseUrl + "|" + (uid || access.slice(-16));
+  const now = Date.now();
+  const hit = onboardingCache.get(cacheKey);
+  if (hit) {
+    if (hit.state === "done" && now - hit.at < 24 * 3600_000) return true;
+    if (hit.state === "fail" && now - hit.at < 10 * 60_000) return false;
+  }
+  if (onboardingInflight.has(cacheKey)) return onboardingInflight.get(cacheKey);
+  const task = (async () => {
+    try {
+      const h = apiHeaders(access, effCfg);
+      const isFin = (j) => j?.finished === true || j?.data?.finished === true;
+      const r1 = await fetchWithTimeout(`${effCfg.apiBaseUrl}/v1/onboarding`, { headers: h }, 12_000);
+      if (r1.ok) {
+        const j1 = await r1.json().catch(() => null);
+        if (isFin(j1)) {
+          onboardingCache.set(cacheKey, { state: "done", at: Date.now() });
+          return true;
+        }
+      }
+      await fetchWithTimeout(`${effCfg.apiBaseUrl}/v1/onboarding/v2/steps/done`, {
+        method: "POST",
+        headers: { ...h, "Content-Type": "application/json" },
+        body: "{}",
+      }, 12_000);
+      await sleep(800);
+      const r2 = await fetchWithTimeout(`${effCfg.apiBaseUrl}/v1/onboarding`, { headers: h }, 12_000);
+      if (r2.ok) {
+        const j2 = await r2.json().catch(() => null);
+        if (isFin(j2)) {
+          onboardingCache.set(cacheKey, { state: "done", at: Date.now() });
+          onboardingActivatedAt.set(access.slice(-16), Date.now());
+          for (const k of Array.from(switchModelCache.keys())) {
+            if (k.startsWith(access.slice(-16) + "|")) switchModelCache.delete(k);
+          }
+          return true;
+        }
+      }
+      onboardingCache.set(cacheKey, { state: "fail", at: Date.now() });
+      return false;
+    } catch {
+      onboardingCache.set(cacheKey, { state: "fail", at: Date.now() });
+      return false;
+    }
+  })().finally(() => { onboardingInflight.delete(cacheKey); });
+  onboardingInflight.set(cacheKey, task);
+  return task;
+}
+
+// 认证服务通用请求头（与官方桌面端 AccountHeaders.build 对齐）
+function authHeaders(regionCfg, { contentType, bearerToken } = {}) {
+  const h = {
+    Accept: "application/json",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "X-Client-Platform": "windows",
+    "X-App-Version": "1.23.0",
+    Origin: regionCfg.webOrigin,
+    "User-Agent": "TodayDesktop/1.23.0 (Windows NT 10.0; Win64; x64)",
+  };
+  if (contentType) h["Content-Type"] = contentType;
+  if (bearerToken) h.Authorization = `Bearer ${bearerToken}`;
+  return h;
+}
+
+// 按 refresh 凭证字符串单飞去重：同一 refreshCredential 并发只发一次换票请求
+const inflightRefreshes = new Map();
+function singleFlight(key, fn) {
+  if (inflightRefreshes.has(key)) return inflightRefreshes.get(key);
+  const p = Promise.resolve()
+    .then(fn)
+    .finally(() => { inflightRefreshes.delete(key); });
+  inflightRefreshes.set(key, p);
+  return p;
+}
+
+function regionFromCred(auth) {
+  const m = auth?.metadata || {};
+  if (m.region === "oversea") return "oversea";
+  if (m.region === "cn") return "cn";
+  if (String(m.authBaseUrl || "").includes("auth.today.ai")) return "oversea";
+  return "cn";
+}
+
+function regionConfigOf(auth) {
+  const m = auth?.metadata || {};
+  const base = REGIONS[regionFromCred(auth)] || REGIONS.cn;
+  return {
+    ...base,
+    authBaseUrl: m.authBaseUrl || base.authBaseUrl,
+    apiBaseUrl: m.apiBaseUrl || base.apiBaseUrl,
+    audience: m.audience || base.audience,
+    oauthClientId: m.oauthClientId || base.oauthClientId,
+    webOrigin: m.webOrigin || base.webOrigin,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 核心换票 1：OAuth2 refreshCredential -> POST /api/auth/oauth2/token
+// （经官方桌面端源码确认：application/x-www-form-urlencoded，字段
+//   grant_type=refresh_token, client_id, refresh_token, resource=<audience>；
+//   refresh_token 一次性轮换，必须返回上游新给的 refresh_token）
+// ---------------------------------------------------------------------------
+async function refreshOAuth2Credential({ refreshCredential, clientId, cfg }) {
+  const rt = bareToken(refreshCredential);
+  if (!rt) throw makeUpstreamError("缺少 refreshCredential", 401);
+  return singleFlight(`oauth2:${clientId}:${rt}`, async () => {
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      client_id: clientId || cfg.oauthClientId,
+      refresh_token: rt,
+      resource: cfg.audience,
+    });
+    let res;
+    try {
+      res = await fetchWithTimeout(`${cfg.authBaseUrl}/api/auth/oauth2/token`, {
+        method: "POST",
+        headers: authHeaders(cfg, { contentType: "application/x-www-form-urlencoded" }),
+        body: body.toString(),
+      }, 25_000);
+    } catch (e) {
+      // 网络异常 / 超时：不标过期
+      throw makeUpstreamError(`网络请求失败: ${e?.message || e}`, 0, "", "");
+    }
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    if (!res.ok || !json?.access_token) {
+      const err = makeUpstreamError(
+        `refresh_token 换票失败 (HTTP ${res.status}): ${json?.message || json?.error || text.slice(0, 160)}`,
+        res.status, text, json?.code || json?.error,
+      );
+      err.expired = isTokenRefused(res.status, text, json);
+      throw err;
+    }
+    const at = String(json.access_token);
+    const nextRt = String(json.refresh_token || rt); // 上游未返回新 RT 时沿用旧值，否则用新 RT
+    const fallbackExp = Date.now() + Number(json.expires_in || DEFAULT_ACCESS_TTL_S) * 1000;
+    const exp = jwtExpiresAtMs(at, fallbackExp) - EXPIRY_SKEW_MS;
+    return {
+      source: "oauth2",
+      access: at,
+      refresh: nextRt,
+      refreshCredential: nextRt,
+      expires: exp,
+      oauthClientId: clientId || cfg.oauthClientId,
+      authBaseUrl: cfg.authBaseUrl,
+      apiBaseUrl: cfg.apiBaseUrl,
+      audience: cfg.audience,
+      region: cfg.region,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 核心换票 2：Better Auth session_token -> GET /api/auth/token 换短效 API JWT
+// ---------------------------------------------------------------------------
+async function sessionToApiJwt({ sessionToken, cfg }) {
+  const st = extractSessionToken(sessionToken);
+  if (!st) throw makeUpstreamError("缺少 session_token", 401);
+  const res = await fetchWithTimeout(`${cfg.authBaseUrl}/api/auth/token`, {
+    method: "GET",
+    headers: authHeaders(cfg, { bearerToken: st }),
+  }, 25_000);
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  if (!res.ok || !json?.token) {
+    const err = makeUpstreamError(
+      `session 换 API JWT 失败 (HTTP ${res.status}): ${json?.message || text.slice(0, 160)}`,
+      res.status, text, json?.code,
+    );
+    err.expired = isTokenRefused(res.status, text, json);
+    throw err;
+  }
+  const jwt = String(json.token);
+  const ttl = Number(json.expiresIn || json.expires_in || 540) * 1000;
+  const exp = jwtExpiresAtMs(jwt, Date.now() + ttl) - EXPIRY_SKEW_MS;
+  return {
+    source: "better-auth-session",
+    access: jwt,
+    refresh: st, // 对 better-auth-session 类型，refresh 存长效 session token，续期时重新签发 JWT
+    sessionToken: st,
+    expires: exp,
+    oauthClientId: cfg.oauthClientId,
+    authBaseUrl: cfg.authBaseUrl,
+    apiBaseUrl: cfg.apiBaseUrl,
+    audience: cfg.audience,
+    region: cfg.region,
+  };
+}
+
+// 读取账号资料与套餐信息（只读）
+async function fetchAccountProfile(access, cfg) {
+  const out = { user: null, pricing: null };
+  const common = apiHeaders(access, cfg);
+  try {
+    const r1 = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/users/me`, { headers: common }, 15_000);
+    if (r1.ok) out.user = await r1.json();
+  } catch {}
+  try {
+    const r2 = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/pricing/status`, { headers: common }, 15_000);
+    if (r2.ok) {
+      const j = await r2.json();
+      out.pricing = j?.data?.status || j?.status || j;
+    }
+  } catch {}
+  return out;
+}
+
+function extractUserInfo(rawMe) {
+  const root = rawMe && typeof rawMe === "object" ? (rawMe.data && typeof rawMe.data === "object" ? rawMe.data : rawMe) : {};
+  const u = root && root.user && typeof root.user === "object" ? root.user : root;
+  const preferredName = String(u?.profile?.preferredName || u?.preferredName || u?.profile?.name || u?.nickname || "").trim();
+  const rawPhone = String(u?.account?.identifier || u?.phoneNumber || u?.identifier || (typeof u?.phone === "string" ? u.phone : "") || "").trim();
+  let phoneMasked = "";
+  if (rawPhone && !rawPhone.includes("@")) {
+    const local = rawPhone.replace(/^\+?86[\s-]*/, "").replace(/[\s-]/g, "");
+    const mMask = local.match(/\d{3}\*{4}\d{4}/);
+    if (mMask) phoneMasked = mMask[0];
+    else {
+      const digits = rawPhone.replace(/\D/g, "");
+      const dLocal = digits.length === 13 && digits.startsWith("86") ? digits.slice(2) : digits;
+      if (dLocal.length >= 7) phoneMasked = dLocal.slice(0, 3) + "****" + dLocal.slice(-4);
+    }
+  }
+  const email = String(u?.email || u?.account?.email || (rawPhone.includes("@") ? rawPhone : "") || "").trim();
+  const uid = String(u?.id || "").trim();
+  return { preferredName, phoneMasked, email, uid, rawPhone };
+}
+
+function friendlyLabel(info, prevAccountId, uid) {
+  const it = info || {};
+  if (it.preferredName && String(it.preferredName).length <= 32) return String(it.preferredName);
+  if (it.phoneMasked) return String(it.phoneMasked);
+  const prev = String(prevAccountId || "").trim();
+  if (prev && !/^[A-Za-z0-9]{20,}$/.test(prev)) return prev;
+  const u = String(uid || it.uid || "");
+  return u ? ("Today 用户" + u.slice(-4)) : "Today 用户";
+}
+
+function planLabelOf(planValue, cfg) {
+  const raw = String(planValue || "").trim();
+  if (!raw) return "Pro 会员";
+  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
+  return translatePlanLabel(raw, cfg);
+}
+
+// 把续期结果合并为宿主凭证对象（保留 metadata、绝不丢字段）
+function mergeTokens(prevAuth, got, profile) {
+  const prevMeta = prevAuth?.metadata || {};
+  const info = extractUserInfo(profile?.user);
+  const uid = info.uid || prevAuth?.uid;
+  const name = friendlyLabel(info, prevAuth?.accountId, uid);
+  const email = info.email || info.phoneMasked || prevMeta.email || prevAuth?.email || name;
+  const isOAuth2Prev = prevMeta.credentialSource === "oauth2" || (prevMeta.credentialSource == null && Boolean(prevMeta.refreshCredential));
+  const nextCredentialSource = got.source === "oauth2" ? "oauth2" : got.source;
+  const nextRefreshCredential = nextCredentialSource === "oauth2"
+    ? (bareToken(got.refreshCredential) || bareToken(prevMeta.refreshCredential) || bareToken(prevAuth?.refresh))
+    : (prevMeta.refreshCredential || "");
+  const nextMetadata = {
+    ...prevMeta,
+    region: got.region,
+    refreshCredential: nextRefreshCredential,
+    oauthClientId: got.oauthClientId || prevMeta.oauthClientId,
+    authBaseUrl: got.authBaseUrl || prevMeta.authBaseUrl,
+    apiBaseUrl: got.apiBaseUrl || prevMeta.apiBaseUrl,
+    audience: got.audience || prevMeta.audience,
+    credentialSource: nextCredentialSource,
+    webOrigin: prevMeta.webOrigin || (got.region === "cn" ? "https://todayai.cn" : "https://today.ai"),
+    plan: planLabelOf(profile?.pricing?.plan || prevMeta.plan || "pro", { region: got.region }),
+  };
+  void isOAuth2Prev;
+  // 仅粘贴了裸 accessToken（无 refreshCredential）时不冒充 OAuth2 RT，也不走 session 换票
+  if (nextCredentialSource === "oauth2" && !nextRefreshCredential) {
+    nextMetadata.credentialSource = "access-token";
+    delete nextMetadata.refreshCredential;
+  }
+  if (got.source === "better-auth-session") {
+    nextMetadata.sessionToken = got.sessionToken;
+    // session 模式不写 refreshCredential，避免误导 refresh 走 OAuth2 通道
+    delete nextMetadata.refreshCredential;
+  }
+  return {
+    type: "oauth",
+    access: got.access,
+    refresh: got.refresh,
+    expires: got.expires,
+    accountId: name || uid || "Today",
+    email: email || name || "today",
+    ...(uid ? { uid: String(uid) } : {}),
+    metadata: nextMetadata,
+  };
+}
+
+// auth.refresh 实现：支持 OAuth2 refreshCredential 与 better-auth session 两种凭证来源
+async function handleRefresh(auth) {
+  if (!auth || auth.type !== "oauth") return undefined;
+  const cfg = regionConfigOf(auth);
+  // 注意：用户刚重新登录后凭证已变更，不要拿旧凭证覆盖
+  const credSource = auth.metadata?.credentialSource || (auth.metadata?.refreshCredential ? "oauth2" : "better-auth-session");
+  if (credSource === "access-token") {
+    // 纯 accessToken（无 RT 无 session）：token 仍新鲜时原样保留（kept），过期时明确提示重新登录但绝不误标 OAuth2 坏票
+    if (Number(auth.expires || 0) > Date.now() + 20_000) return { ...auth, metadata: { ...(auth.metadata || {}) }, signIn: "kept" };
+    const err = makeUpstreamError("Today 当前凭证为单次 accessToken（无 refreshCredential），已到期请重新登录", 0);
+    err.expired = false;
+    throw signInAwareError(err);
+  }
+  try {
+    let got;
+    if (credSource === "oauth2" || Boolean(auth.metadata?.refreshCredential)) {
+      const rc = bareToken(auth.metadata?.refreshCredential || auth.refresh);
+      // OAuth2 槽保持 refreshCredential 与 credentialSource 完整性
+      if (!rc) throw Object.assign(new Error("缺少 refreshCredential"), { status: 401, expired: true });
+      got = await refreshOAuth2Credential({ refreshCredential: rc, clientId: auth.metadata?.oauthClientId, cfg });
+    } else {
+      const st = auth.metadata?.sessionToken || auth.refresh;
+      if (!st) throw Object.assign(new Error("缺少 session token"), { status: 401, expired: true });
+      got = await sessionToApiJwt({ sessionToken: st, cfg });
+    }
+    await ensureOnboardingDone(got.access, cfg);
+    const profile = await fetchAccountProfile(got.access, cfg);
+    return mergeTokens(auth, got, profile);
+  } catch (e) {
+    // 仅明确 401 / 凭证失效标 expired（抛带 signIn 的 Error，宿主捕获后标过期且不改写原凭证）；
+    // 403 / 429 / 5xx / 网络超时一律 signIn:"kept"。
+    const err = signInAwareError(e);
+    if (e?.expired) err.signIn = "expired";
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 聊天协议桥接：OpenAI /chat/completions -> Today /v1/messages
+// Today 支持 canonical typed 与 legacy 两种发送格式（模型目录来自 /v1/pricing/status）：
+//  1. 若请求的是模型 optionId（如 model.glm-5.4），先查套餐已选模型，不一致则 PUT /v1/pricing/model-option
+//     或在消息体中附带 optionId（上游支持 mode 字段时一并传）。
+//  2. 发送 POST {apiBaseUrl}/v1/messages（携带 messages 展开后的上下文文本、tools 说明），
+//     返回 200/201/202，取 threadId / conversationId / canonicalMessage / messageId。
+//  3. 轮询 GET /v1/conversations/messages?isMainChat=true&limit=50（以及 threadId 过滤）
+//     或 GET /v1/messages?threadId=<id>，直到出现 state==="completed" / isFinal===true 的 assistant 消息。
+//  4. 若上游 SSE（POST /v1/messages 返回 text/event-stream）则直接消费流。
+// ---------------------------------------------------------------------------
+const SMART_MODE_CN = {
+  "mode.balanced": { name: "Today 均衡档", tagText: "智能调度·倍率浮动" },
+  "mode.fast": { name: "Today 极速档", tagText: "智能调度·倍率浮动" },
+  "mode.power": { name: "Today 强力档", tagText: "智能调度·倍率浮动" },
+};
+const FALLBACK_MODELS = [
+  { id: "mode.balanced", name: "Today 均衡档", disabled: false, tagText: "智能调度·倍率浮动", rate: 0 },
+  { id: "mode.fast", name: "Today 极速档", disabled: false, tagText: "智能调度·倍率浮动", rate: 0 },
+  { id: "mode.power", name: "Today 强力档", disabled: false, tagText: "智能调度·倍率浮动", rate: 0 },
+  { id: "model.deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", disabled: false },
+  { id: "model.glm-5.4", name: "GLM 5.4", disabled: false },
+  { id: "model.glm-5.3", name: "GLM 5.3", disabled: false },
+  { id: "model.kimi-k3.2-flash", name: "Kimi K3.2 Flash", disabled: false },
+  { id: "model.kimi-k3.1-pro", name: "Kimi K3.1 Pro", disabled: false },
+  { id: "model.qwen3.8-max", name: "Qwen3.8 Max", disabled: false },
+  { id: "model.minimax-m4", name: "MiniMax M4", disabled: false },
+  { id: "model.hy4", name: "HY4", disabled: false },
+];
+
+function textOfContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return content == null ? "" : String(content);
+  const parts = [];
+  for (const c of content) {
+    if (typeof c === "string") parts.push(c);
+    else if (c?.type === "text" && typeof c.text === "string") parts.push(c.text);
+    else if (c?.text) parts.push(String(c.text));
+  }
+  return parts.join("\n");
+}
+
+// 把 OpenAI messages + tools 组装成 Today 的用户消息文本（保留角色结构、工具定义与工具结果）
+function buildTodayPrompt(body) {
+  const allowTools = body?.tool_choice !== "none" && Array.isArray(body.tools) && body.tools.length > 0;
+  const sysLines = [];
+  const conv = [];
+  let seenNonSys = false;
+  let lastUser = "";
+  for (const m of body?.messages || []) {
+    const role = String(m?.role || "user");
+    const txt = textOfContent(m?.content);
+    if (role === "system" || role === "developer") {
+      if (!txt.trim()) continue;
+      if (!seenNonSys) sysLines.push(txt);
+      else conv.push(`[补充系统提醒]\n<system-reminder>\n${txt}\n</system-reminder>`);
+      continue;
+    }
+    seenNonSys = true;
+    if (role === "user") { lastUser = txt || lastUser; conv.push(txt || ""); }
+    else if (role === "assistant") {
+      let seg = txt || "";
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+        seg += `\n（此前助手调用工具：${m.tool_calls.map((tc) => `${tc.function?.name}(${tc.function?.arguments || "{}"})`).join(", ")}）`;
+      }
+      conv.push(`[助手此前回复]\n${seg.trim()}`);
+    } else if (role === "tool") {
+      conv.push(`[工具 ${m.name || m.tool_call_id || ""} 返回结果]\n${txt}`);
+    } else if (txt) conv.push(txt);
+  }
+  const blocks = [];
+  if (sysLines.length) blocks.push(`[系统指令]\n${sysLines.join("\n\n")}`);
+  if (conv.length) blocks.push(`[对话历史与最新上下文]\n${conv.join("\n\n")}`);
+  if (allowTools) {
+    const defs = body.tools.map((t) => {
+      const fn = t.function || t;
+      return `- ${fn.name}: ${fn.description || ""} 参数JSONSchema: ${JSON.stringify(fn.parameters || {})}`;
+    });
+    blocks.push(`[可用工具定义] 如需调用外部工具，只输出一个 JSON 代码块，内容为 {"tool_calls":[{"name":"工具名","arguments":{...}}]}（工具名必须来自下表，禁止编造）。不需要工具则直接用自然语言回答：\n${defs.join("\n")}`);
+  }
+  const lastKind = (body?.messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer").slice(-1)[0]?.role || "user";
+  const cue = lastKind === "tool"
+    ? `请根据最新工具返回结果继续回应用户的请求（不要复述历史，不要编造未执行的工具结果）。用户原始诉求：${lastUser}`
+    : `请直接回应以上上下文中的最新诉求（以最后一条真实用户请求为准，遵循系统指令，不要复述本提示词模板）：${lastUser || "请继续"}`;
+  blocks.push(`【当前任务】\n${cue}`);
+  return blocks.join("\n\n").trim();
+}
+
+// 从助手文本中解析可能的工具调用块
+function __extractToolCallsRaw(text) {
+  if (!text || typeof text !== "string") return { content: text || "", toolCalls: null };
+  const patterns = [
+    /```(?:json)?\s*(\{[\s\S]*?"tool_calls"[\s\S]*?\})\s*```/,
+    /(\{\s*"tool_calls"\s*:\s*\[[\s\S]*?\]\s*\})/,
+  ];
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (!m) continue;
+    try {
+      const j = JSON.parse(m[1]);
+      if (Array.isArray(j?.tool_calls) && j.tool_calls.length) {
+        const calls = j.tool_calls.map((c, idx) => {
+          const name = c.name || c.function?.name;
+          const rawArgs = c.arguments ?? c.function?.arguments ?? {};
+          if (!name) return null;
+          return {
+            id: `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}_${idx}`,
+            type: "function",
+            function: { name, arguments: typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs) },
+          };
+        }).filter(Boolean);
+        if (calls.length) {
+          const cleaned = text.replace(m[0], "").trim();
+          return { content: cleaned, toolCalls: calls };
+        }
+      }
+    } catch {}
+  }
+  return { content: text, toolCalls: null };
+}
+
+function extractToolCalls(text, allowedNames = null) {
+  if (!allowedNames || !allowedNames.size) return { content: text || "", toolCalls: null };
+  const r = __extractToolCallsRaw(text);
+  if (!r || !Array.isArray(r.toolCalls) || !r.toolCalls.length) return { content: text || "", toolCalls: null };
+  const kept = r.toolCalls.filter((tc) => {
+    const n = tc?.function?.name || tc?.name || "";
+    return allowedNames.has(n);
+  });
+  if (!kept.length) return { content: text || "", toolCalls: null };
+  return { content: r.content, toolCalls: kept };
+}
+
+// 从各种 Today 消息结构中提取正文文本与状态
+function extractMessageText(msg) {
+  if (!msg || typeof msg !== "object") return "";
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content.map((p) => p?.text || p?.content?.text || "").join("");
+  }
+  const parts = msg.body?.parts || msg.body?.parts?.parts;
+  if (Array.isArray(parts)) {
+    return parts.filter((p) => !p.type || p.type === "text" || p.messageType === "text").map((p) => p.text || p.content?.text || "").join("");
+  }
+  return "";
+}
+// 只认领本次发送真正触发的模型回复：
+// - id 必须是 msg_aw_（上游真实模型回答；msg_logical_ 是“👍”占位/回执气泡，绝不能当回复返回）
+// - 必须精确绑定本次 clientMessageId 或 user messageId（不跨请求、不跨会话偷旧回复）
+// - originTriggerType 若存在，只能是 asst_response（排除 automation / asst_proactive 主动推送）
+function isTodayOwnReply(m, clientMessageId, userMessageId) {
+  if (!m || typeof m !== "object") return false;
+  const role = String(m.role || m.authorType || m.senderType || "").toLowerCase();
+  if (role !== "assistant") return false;
+  const mid = String(m.id || m.messageId || "");
+  if (!mid.startsWith("msg_aw_")) return false;
+  const trig = m.originTriggerType;
+  if (trig !== undefined && trig !== null && String(trig) !== "" && String(trig) !== "asst_response") return false;
+  const ocm = String(m.originClientMessageId || m.clientMessageId || "");
+  const omid = String(m.originMessageId || m.replyToId || m.parentMessageId || "");
+  const byClient = clientMessageId && ocm === String(clientMessageId);
+  const byMsg = userMessageId && omid === String(userMessageId);
+  if (!byClient && !byMsg) return false;
+  if (__todayIsServed(mid)) return false;
+  return true;
+}
+
+function isMessageInProgress(m) {
+  const st = String(m?.state || m?.status || "").toLowerCase();
+  if (st === "in_progress" || st === "streaming" || st === "running" || st === "pending" || st === "queued") return true;
+  if (m?.isFinal === false || m?.isFinal === "false") return true;
+  return !isMessageFinal(m);
+}
+
+// 估算 prompt / completion token 数（上游不返回真实 usage，给宿主一个近似值用于上下文计数与自动压缩）
+function estimateTokenCount(text) {
+  const s = String(text || "");
+  if (!s) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const ch of s) {
+    if (ch.codePointAt(0) > 255) cjk++;
+    else other++;
+  }
+  return Math.max(1, Math.ceil(cjk * 0.85 + other / 4));
+}
+
+function isMessageFinal(msg) {
+  const st = String(msg?.state || "").toLowerCase();
+  const status = String(msg?.status || "").toLowerCase();
+  return st === "completed" || msg?.isFinal === true || msg?.isFinal === "true" || status === "completed" || status === "succeeded";
+}
+
+// 解析上游消息列表响应（兼容 data 为数组、data.items 或 items）
+function listItemsFromResponse(json) {
+  if (!json) return [];
+  const d = json.data ?? json;
+  if (Array.isArray(d)) return d;
+  if (Array.isArray(d?.items)) return d.items;
+  if (Array.isArray(d?.messages)) return d.messages;
+  if (Array.isArray(json.items)) return json.items;
+  return [];
+}
+
+async function switchModelOptionIfNeeded(model, access, cfg) {
+  model = String(model || "");
+  if (!model || !access) return false;
+  const cacheKey = String(access).slice(-16) + "|" + model;
+  const cached = switchModelCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 15_000) return true;
+  const headers = apiHeaders(access, cfg, { "Content-Type": "application/json" });
+  const remember = () => {
+    switchModelCache.set(cacheKey, { at: Date.now() });
+    if (switchModelCache.size > 256) switchModelCache.delete(switchModelCache.keys().next().value);
+    return true;
+  };
+
+  if (model.startsWith("model.")) {
+    // 优先走官方客户端现行 model-services/selection 接口
+    let useNewApi = false;
+    try {
+      const g = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/model-services/selection`, { headers }, 12_000);
+      if (g.status !== 404) {
+        useNewApi = true;
+        if (g.ok) {
+          const j = await g.json().catch(() => null);
+          const sel = j?.data?.selection || j?.selection || null;
+          if (sel?.optionId === model) return remember();
+        }
+        const put = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/model-services/selection`, {
+          method: "PUT", headers, body: JSON.stringify({ optionId: model }),
+        }, 12_000);
+        if (put.status === 204) {
+          const g2 = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/model-services/selection`, { headers }, 12_000);
+          if (g2.ok) {
+            const j2 = await g2.json().catch(() => null);
+            const sel2 = j2?.data?.selection || j2?.selection || null;
+            if (sel2?.optionId === model) return remember();
+          }
+        } else if (put.status === 200) {
+          const t = await put.text().catch(() => "");
+          let sel3 = null;
+          try { const pj = t ? JSON.parse(t) : null; sel3 = pj?.data?.selection || pj?.selection || null; } catch {}
+          if (sel3?.optionId === model || !sel3) return remember();
+        } else if (put.ok) {
+          return remember();
+        }
+      }
+    } catch {}
+    if (useNewApi) {
+      // 新接口可达但确认未切到目标模型时，尝试旧接口兜底后再报错返回 false
+    }
+  }
+
+  // 回退旧 pricing/model-option（同时兼容 mode.* 档位探测）
+  try {
+    const st = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/pricing/status`, { headers }, 12_000);
+    if (st.ok) {
+      const j = await st.json();
+      const status = j?.data?.status || j?.status || j || {};
+      const selected = status?.modelOptions?.selectedOptionId ?? status?.selectedOptionId;
+      const opts = Array.isArray(status?.modelOptions?.options) ? status.modelOptions.options : [];
+      if (selected === model) return remember();
+      const exists = opts.some((o) => (o.id || o.optionId) === model && !o.disabled);
+      if (exists) {
+        const put = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/pricing/model-option`, {
+          method: "PUT", headers, body: JSON.stringify({ optionId: model }),
+        }, 12_000);
+        if (put.ok) return remember();
+      }
+    }
+  } catch {}
+
+  if (model.startsWith("mode.")) {
+    // mode.* 消息体仍会携带 mode 字段，不阻断智能调度
+    return remember();
+  }
+  try { console.warn(`[today] failed to switch model option to ${model}`); } catch {}
+  return false;
+}
+
+const __todayServedReplyIds = new Map();
+function __markTodayServed(id) {
+  const k = String(id || "");
+  if (!k) return;
+  __todayServedReplyIds.delete(k);
+  __todayServedReplyIds.set(k, Date.now());
+  while (__todayServedReplyIds.size > 2000) {
+    const oldest = __todayServedReplyIds.keys().next().value;
+    __todayServedReplyIds.delete(oldest);
+  }
+}
+function __todayIsServed(id) {
+  const k = String(id || "");
+  if (!k) return false;
+  const at = __todayServedReplyIds.get(k);
+  if (!at) return false;
+  if (Date.now() - at > 30 * 60_000) { __todayServedReplyIds.delete(k); return false; }
+  return true;
+}
+const __todayConvQueues = new Map();
+// 发送消息并轮询直至回复完成；onDelta(累积全文) 回调用于流式增量推送
+async function __runTodayConversationInner({ body, model, access, auth, cfg, signal, onDelta }) {
+  const prompt = buildTodayPrompt(body);
+  if (!prompt) throw Object.assign(new Error("Today: messages 内容为空"), { status: 400 });
+  const __sendStartAt = Date.now();
+  const modelOpt = String(model || "mode.balanced");
+  await ensureOnboardingDone(access, cfg);
+  const switched = await switchModelOptionIfNeeded(modelOpt, access, cfg);
+  if (!switched && modelOpt.startsWith("model.")) {
+    try { console.warn(`[today] switch model unconfirmed for ${modelOpt}, continuing`); } catch {}
+  }
+
+  const headers = apiHeaders(access, cfg, { "Content-Type": "application/json" });
+  // 构造发送体：canonical typed 优先，若上游报 400 校验错误则回退 legacy 格式
+  const clientMessageId = `msg_${crypto.randomUUID().replace(/-/g, "")}`;
+  const canonicalBody = {
+    clientMessageId,
+    isMainChat: true,
+    body: { parts: [{ id: `part_${crypto.randomUUID().slice(0, 12)}`, type: "text", text: prompt }] },
+  };
+  const legacyBody = { message: prompt, content: prompt, clientMessageId, isMainChat: true };
+  if (modelOpt.startsWith("mode.")) {
+    canonicalBody.mode = modelOpt;
+    legacyBody.mode = modelOpt;
+  }
+
+  const sentAt = Date.now();
+  const sendOnce = async (payload) => fetchWithTimeout(`${cfg.apiBaseUrl}/v1/messages`, {
+    method: "POST", headers, body: JSON.stringify(payload), signal,
+  }, 60_000);
+
+  let sendRes = null;
+  let rawText = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      for (const k of Array.from(switchModelCache.keys())) {
+        if (k.startsWith(String(access).slice(-16) + "|")) switchModelCache.delete(k);
+      }
+      await switchModelOptionIfNeeded(modelOpt, access, cfg);
+    }
+    sendRes = await sendOnce(canonicalBody);
+    rawText = await sendRes.text();
+    if (!sendRes.ok && sendRes.status === 400 && /invalid|validation|parts|schema|body/i.test(rawText)) {
+      sendRes = await sendOnce(legacyBody);
+      rawText = await sendRes.text();
+    }
+    if (sendRes.status === 429 && rawText.includes("quota_denied")) {
+      let progress = null;
+      try {
+        const pr = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/pricing/status`, { headers }, 12_000);
+        if (pr.ok) {
+          const pj = await pr.json();
+          const pst = pj?.data?.status || pj?.status || pj || {};
+          const pv = Number(pst?.usage?.progress);
+          if (Number.isFinite(pv)) progress = pv;
+        }
+      } catch {}
+      const justActivated = Date.now() - (onboardingActivatedAt.get(String(access).slice(-16)) || 0) < 10 * 60_000;
+      if (progress !== null && progress >= 100) {
+        // 真实月度套餐额度耗尽：保留 429 交宿主按配额轮换账号
+        throw makeUpstreamError("Today 本周期套餐额度已用尽（HTTP 429），请切换账号或等待重置", 429, rawText);
+      }
+      if (attempt === 0 && (progress === null || progress < 100 || justActivated)) {
+        await sleep(2500);
+        continue;
+      }
+      throw makeUpstreamError("Today 发送消息暂时未通过（HTTP 429），请稍后重试", 503, rawText);
+    }
+    break;
+  }
+
+  // 若上游直接返回 text/event-stream（流式消息推送），直接解析
+  const contentType = String(sendRes.headers.get("content-type") || "");
+  if (contentType.includes("text/event-stream")) {
+    const txt = await readSimpleSseText(sendRes, onDelta);
+    return { text: txt, threadId: null, messageId: null, raw: null };
+  }
+  if (sendRes.status === 401) {
+    const e = makeUpstreamError("Today 访问令牌已被拒绝（401）", 401, rawText);
+    e.expired = true;
+    throw e;
+  }
+  if (sendRes.status === 429 || sendRes.status >= 500 || sendRes.status === 403 || !sendRes.ok) {
+    throw makeUpstreamError(`Today 发送消息失败 HTTP ${sendRes.status}: ${rawText.slice(0, 240)}`, sendRes.status || 502, rawText);
+  }
+
+  let j = null;
+  try { j = JSON.parse(rawText); } catch {}
+  const data = j?.data || j || {};
+  const threadId = data.threadId || data.conversationId || data.canonicalMessage?.threadId || null;
+  const conversationId = data.conversationId || data.canonicalMessage?.conversationId || null;
+  const messageId = data.messageId || data.message_id || data.canonicalMessage?.id || data.id || null;
+  // 若发送响应里已带完整回复文本（同样必须过 msg_aw_ 严格校验，防占位气泡）
+  const cm = data.canonicalMessage || data;
+  const cmRole = String(cm?.role || cm?.authorType || "").toLowerCase();
+  const promptTokens = estimateTokenCount(prompt);
+  if (cmRole === "assistant" && isTodayOwnReply(cm, clientMessageId, messageId)) {
+    const immediate = extractMessageText(cm);
+    if (immediate && !isMessageInProgress(cm)) {
+      __markTodayServed(String(cm.id || ""));
+      onDelta?.(immediate, true);
+      return { text: immediate, threadId, messageId: cm.id || messageId, raw: cm, promptTokens };
+    }
+  }
+
+  // 只轮询本次发送返回的 threadId（服务端每次生成全新 threadId，天然隔离其它会话与主动推送）
+  const deadline = Date.now() + Number(process.env.TODAY_REPLY_TIMEOUT_MS || 180_000);
+  const settleMs = Number(process.env.TODAY_SETTLE_MS || 2800);
+  let lastPayload = null;
+  let best = "";
+  let settledSince = 0;
+  let lastSig = "";
+  let pollInterval = Number(process.env.TODAY_POLL_INTERVAL_MS || 800);
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw makeUpstreamError("请求已取消", 499);
+    await sleep(pollInterval);
+    const urls = [];
+    if (threadId) urls.push(`${cfg.apiBaseUrl}/v1/messages?threadId=${encodeURIComponent(threadId)}&limit=50`);
+    else urls.push(`${cfg.apiBaseUrl}/v1/conversations/messages?isMainChat=true&limit=50`);
+    let sawFinalList = false;
+    for (const u of urls) {
+      let r;
+      try { r = await fetchWithTimeout(u, { headers }, 15_000); } catch { continue; }
+      if (r.status === 401) {
+        const e = makeUpstreamError("Today 轮询回复时凭证失效（401）", 401, "");
+        e.expired = true;
+        throw e;
+      }
+      if (!r.ok) continue;
+      let pj = null;
+      try { pj = JSON.parse(await r.text()); } catch { continue; }
+      const items = listItemsFromResponse(pj);
+      const own = items.filter((m) => isTodayOwnReply(m, clientMessageId, messageId));
+      if (!own.length) continue;
+      const anyInProgress = own.some((m) => isMessageInProgress(m));
+      const withText = own
+        .filter((m) => String(extractMessageText(m) || "").trim().length > 0)
+        .sort((a, b) => (Date.parse(a.createdAt || 0) || 0) - (Date.parse(b.createdAt || 0) || 0));
+      if (!withText.length) { settledSince = 0; continue; }
+      const txt = withText.map((m) => extractMessageText(m)).join("\n\n");
+      const sig = withText.map((m) => `${m.id}:${m.updatedAt || m.state || ""}:${extractMessageText(m).length}`).join("|") + (anyInProgress ? "|busy" : "");
+      if (txt !== best) {
+        best = txt;
+        onDelta?.(best, false);
+      }
+      lastPayload = withText[withText.length - 1];
+      const now = Date.now();
+      if (anyInProgress || sig !== lastSig) {
+        lastSig = sig;
+        settledSince = now;
+        continue;
+      }
+      if (!settledSince) settledSince = now;
+      if (now - settledSince >= settleMs) {
+        for (const m of withText) __markTodayServed(String(m.id || ""));
+        sawFinalList = true;
+        break;
+      }
+    }
+    if (sawFinalList) {
+      return { text: best, threadId, messageId: lastPayload?.id || messageId, raw: lastPayload, promptTokens };
+    }
+    pollInterval = Math.min(1500, pollInterval + 100);
+  }
+  throw makeUpstreamError("Today 等待本次回复超时（未收到模型正式回复，已丢弃占位/旧消息）", 504);
+}
+
+async function runTodayConversation(args) {
+  const key = String(args?.auth?.uid || args?.auth?.accountId || args?.auth?.email || args?.access || "anon").slice(-40);
+  const prev = __todayConvQueues.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  __todayConvQueues.set(key, gate);
+  await prev.catch(() => {});
+  try {
+    return await __runTodayConversationInner(args);
+  } finally {
+    release();
+    if (__todayConvQueues.get(key) === gate) __todayConvQueues.delete(key);
+  }
+}
+
+// 消费 text/event-stream 流，提取文本增量
+async function readSimpleSseText(res, onDelta) {
+  if (!res.body) return res.text().then((t) => t);
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  let full = "";
+  const handleEvent = (raw) => {
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      const d = line.slice(5).trim();
+      if (!d || d === "[DONE]") continue;
+      try {
+        const j = JSON.parse(d);
+        const delta = j.delta?.content || j.content || j.text || j.message?.content || "";
+        if (typeof delta === "string" && delta) {
+          full += delta;
+          onDelta?.(full, false);
+        }
+      } catch {}
+    }
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.search(/\r?\n\r?\n/)) >= 0) {
+      const chunk = buf.slice(0, idx);
+      buf = buf.slice(idx + (buf[idx] === "\r" ? 4 : 2));
+      handleEvent(chunk);
+    }
+  }
+  if (buf.trim()) handleEvent(buf);
+  return full;
+}
+
+// 构造 OpenAI 兼容响应（非流式 JSON / 流式 SSE）
+function buildOpenAiResponse({ text, model, stream, status = 200, allowedNames = null, toolChoice = "auto", promptTokens = 0 }) {
+  const id = `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 28)}`;
+  const created = Math.floor(Date.now() / 1000);
+  const { content, toolCalls } = toolChoice === "none" ? { content: text || "", toolCalls: null } : extractToolCalls(text, allowedNames);
+  const finishReason = toolCalls ? "tool_calls" : "stop";
+  const approxTokens = Math.ceil(String(text || "").length / 3);
+  if (!stream) {
+    return new Response(JSON.stringify({
+      id, object: "chat.completion", created, model,
+      choices: [{
+        index: 0,
+        message: { role: "assistant", content: content || null, ...(toolCalls ? { tool_calls: toolCalls } : {}) },
+        finish_reason: finishReason,
+      }],
+      usage: { prompt_tokens: Math.max(1, Number(promptTokens) || estimateTokenCount(text)), completion_tokens: approxTokens, total_tokens: Math.max(1, Number(promptTokens) || estimateTokenCount(text)) + approxTokens },
+    }), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
+  }
+  const enc = new TextEncoder();
+  const streamObj = new ReadableStream({
+    start(controller) {
+      const send = (obj) => controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
+      const base = { id, object: "chat.completion.chunk", created, model };
+      send({ ...base, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] });
+      if (toolCalls) {
+        for (let i = 0; i < toolCalls.length; i++) {
+          const tc = toolCalls[i];
+          send({
+            ...base,
+            choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: tc.id, type: "function", function: { name: tc.function.name, arguments: "" } }] }, finish_reason: null }],
+          });
+          for (let p = 0; p < tc.function.arguments.length; p += 200) {
+            send({
+              ...base,
+              choices: [{ index: 0, delta: { tool_calls: [{ index: i, function: { arguments: tc.function.arguments.slice(p, p + 200) } }] }, finish_reason: null }],
+            });
+          }
+        }
+      } else {
+        const s = content || "";
+        for (let p = 0; p < s.length; p += 120) {
+          send({ ...base, choices: [{ index: 0, delta: { content: s.slice(p, p + 120) }, finish_reason: null }] });
+        }
+      }
+      send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finishReason }] });
+      send({ ...base, choices: [], usage: { prompt_tokens: Math.max(1, Number(promptTokens) || 0), completion_tokens: approxTokens, total_tokens: Math.max(1, Number(promptTokens) || 0) + approxTokens } });
+      controller.enqueue(enc.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  });
+  return new Response(streamObj, {
+    status,
+    headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", Connection: "keep-alive" },
+  });
+}
+
+function jsonErrorResponse(status, message, signIn) {
+  return new Response(JSON.stringify({ error: { message, type: signIn === "expired" ? "authentication_error" : "api_error" } }), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...(signIn ? { "X-Magpie-Sign-In": signIn } : {}),
+    },
+  });
+}
+
+// 内存中保存最近一次续期结果（key 为 uid/accountId/旧 RT），避免 Today 一次性 refreshCredential 在宿主写回延迟期间被并发重复消费
+const latestRenewedMap = new Map();
+function authIdentityKey(a) {
+  return String(a?.uid || a?.accountId || a?.email || a?.metadata?.refreshCredential || (a?.refresh ? "rt_" + String(a.refresh).slice(-24) : (a?.access ? "at_" + String(a.access).slice(-24) : "none")));
+}
+async function getValidAuth(getAuth, forceRefresh = false, client = null) {
+  const stored = await getAuth();
+  if (!stored || stored.type !== "oauth") throw Object.assign(new Error("Today 账号未登录"), { status: 401, expired: true });
+  const k = authIdentityKey(stored);
+  const mem = latestRenewedMap.get(k);
+  // 内存里刚换到的新凭证比磁盘新（磁盘 access 过期而内存未过期）时优先用内存，并顺带补写回宿主
+  let cur = stored;
+  if (mem && mem.refresh !== stored.refresh && Number(mem.expires || 0) > Date.now() + 30_000 && Number(stored.expires || 0) <= Number(mem.expires || 0)) {
+    cur = mem;
+    if (client?.auth?.set) { client.auth.set({ path: { id: PROVIDER_ID }, body: mem }).catch(() => {}); }
+  } else {
+    latestRenewedMap.delete(k);
+  }
+  const now = Date.now();
+  if (!forceRefresh && cur.access && Number(cur.expires || 0) > now + 20_000) return cur;
+  // 续期前先清理旧单飞（确保按新 refresh 单飞）；单飞内串行调用 handleRefresh
+  const next = await handleRefresh(cur);
+  if (next?.access) {
+    latestRenewedMap.set(k, next);
+    if (latestRenewedMap.size > 64) latestRenewedMap.delete(latestRenewedMap.keys().next().value);
+    if (client?.auth?.set) {
+      try { await client.auth.set({ path: { id: PROVIDER_ID }, body: next }); } catch {}
+    }
+  }
+  return next || cur;
+}
+
+// 读取模型目录（按账号套餐实际 modelOptions 返回）
+async function fetchLiveModels(cred, cfg) {
+  await ensureOnboardingDone(cred, cfg);
+  const headers = apiHeaders(cred.access, cfg);
+  const mapPricingOptions = (opts) => (Array.isArray(opts) ? opts : []).filter((o) => o?.id).map((o) => {
+    const sub = String(o?.display?.subtitle || "");
+    const isSmartMode = String(o.id).startsWith("mode.");
+    const rm = sub.match(/([0-9.]+)\s*(?:倍|[x×])/i);
+    const rate = isSmartMode ? 0 : (rm ? Number(rm[1]) : 1);
+    const isFree = /免费|\bfree\b/i.test(sub);
+    const smartMeta = SMART_MODE_CN[o.id] || null;
+    return {
+      id: o.id,
+      name: smartMeta ? smartMeta.name : (o?.display?.title || o.id),
+      rate: isSmartMode ? 0 : (Number.isFinite(rate) && rate > 0 ? rate : 1),
+      tagText: isSmartMode ? "智能调度" : (isFree ? "对话免费" : ""),
+      isFree,
+      subtitle: sub,
+      disabled: o.disabled === true,
+      contextWindow: Number(o.contextWindow || o.maxInputTokens || 200000),
+    };
+  });
+
+  // 1) 优先新模型目录 /v1/model-services/catalog
+  let catalogOk = false;
+  let models = [];
+  try {
+    const rc = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/model-services/catalog`, { headers }, 15_000);
+    if (rc.status === 401) {
+      const e = makeUpstreamError("Today 模型目录读取返回 401", 401);
+      e.expired = true;
+      throw e;
+    }
+    if (rc.ok) {
+      const jc = await rc.json().catch(() => null);
+      const items = jc?.data?.official?.items;
+      if (Array.isArray(items) && items.length) {
+        catalogOk = true;
+        models = items.filter((it) => it?.optionId).map((it) => {
+          const desc = String(it.description || "");
+          const isSmartMode = String(it.optionId).startsWith("mode.");
+          const rm = desc.match(/([0-9.]+)\s*(?:倍|[x×])/i);
+          const rate = isSmartMode ? 0 : (rm ? Number(rm[1]) : 1);
+          const isFree = /免费|free/i.test(desc);
+          const smartMeta = SMART_MODE_CN[it.optionId] || null;
+          return {
+            id: it.optionId,
+            name: smartMeta ? smartMeta.name : (it.name || it.optionId),
+            rate: isSmartMode ? 0 : (Number.isFinite(rate) && rate > 0 ? rate : 1),
+            isFree,
+            tagText: isFree ? "对话免费" : "",
+            contextWindow: Number(it.contextWindow || it.context || 200000),
+            disabled: it.disabled === true,
+            subtitle: desc,
+          };
+        });
+        // 合并 pricing/status 中额外的 mode.* 智能档位（失败不影响 catalog 模型）
+        try {
+          const pr = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/pricing/status`, { headers }, 12_000);
+          if (pr.ok) {
+            const pj = await pr.json();
+            const pst = pj?.data?.status || pj?.status || pj || {};
+            const extraModes = mapPricingOptions(pst?.modelOptions?.options).filter((m) => m.id.startsWith("mode."));
+            for (const em of extraModes) {
+              if (!models.some((m) => m.id === em.id)) models.push(em);
+            }
+          }
+        } catch {}
+      }
+    }
+  } catch (e) {
+    if (e?.expired) throw e;
+    catalogOk = false;
+  }
+
+  // 2) 回退原 /v1/pricing/status
+  if (!catalogOk) {
+    const r = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/pricing/status`, { headers }, 15_000);
+    if (r.status === 401) {
+      const e = makeUpstreamError("Today 模型目录读取返回 401", 401);
+      e.expired = true;
+      throw e;
+    }
+    if (!r.ok) throw makeUpstreamError(`读取模型目录失败 HTTP ${r.status}`, r.status);
+    const j = await r.json();
+    const st = j?.data?.status || j?.status || {};
+    models = mapPricingOptions(st?.modelOptions?.options);
+    if (!models.some((m) => m.id.startsWith("mode."))) {
+      for (const m of FALLBACK_MODELS.filter((x) => x.id.startsWith("mode."))) models.unshift(m);
+    }
+    return { models, status: st };
+  }
+
+  if (!models.some((m) => m.id.startsWith("mode."))) {
+    for (const m of FALLBACK_MODELS.filter((x) => x.id.startsWith("mode."))) models.unshift(m);
+  }
+  return { models, status: {} };
+}
+
+// 把模型列表转为 OpenCode provider.models 格式
+function toProviderModels(list) {
+  const out = {};
+  for (const m of list) {
+    const isSmartMode = String(m.id || "").startsWith("mode.");
+    const rate = isSmartMode ? 0 : Number(m.rate || 0);
+    const cleanName = (v) => String(v || "").replace(/[（(]\s*[0-9.]+\s*[x×倍]\s*[)）]/g, "").trim();
+    const baseName = isSmartMode ? (SMART_MODE_CN[m.id]?.name || cleanName(m.name) || m.id) : (cleanName(m.name) || m.id);
+    out[m.id] = {
+      id: m.id,
+      name: baseName,
+      rate: rate > 0 ? rate : 0,
+      rateWas: 0,
+      tag: isSmartMode ? "智能调度" : (m.tagText || (m.isFree ? "对话免费" : "")),
+      family: "today",
+      release_date: "2026-01-01",
+      attachment: false,
+      reasoning: false,
+      temperature: true,
+      tool_call: true,
+      limit: { context: Number(m.contextWindow || 200000), output: 32768 },
+      cost: { input: 0, output: 0 },
+      modalities: { input: ["text"], output: ["text"] },
+      options: {},
+      headers: {},
+    };
+  }
+  return out;
+}
+
+// usage / checkin：套餐用量纯文本行 + 成长积分查询与申报
+function translatePlanLabel(p, cfg) {
+  const k = String(p || "").trim().toLowerCase();
+  if (cfg && cfg.region === "oversea") {
+    const mapEn = { pro: "Pro 会员（国际区）", free: "免费版（国际区）", plus: "进阶版（国际区）", max: "旗舰版（国际区）", ultra: "至尊旗舰版（国际区）" };
+    return mapEn[k] || "套餐（国际区）";
+  }
+  const mapCn = { pro: "Pro 会员", free: "免费版", plus: "进阶版", max: "旗舰版", ultra: "至尊旗舰版" };
+  return mapCn[k] || "套餐";
+}
+
+const MONTH_NUM = { jan:1, feb:2, mar:3, apr:4, may:5, jun:6, jul:7, aug:8, sep:9, oct:10, nov:11, dec:12 };
+function resetLabelCn(u) {
+  const uText = u || {};
+  let resetMs = 0;
+  if (uText.resetAt) {
+    const n = Number(uText.resetAt);
+    if (Number.isFinite(n) && n > 0) resetMs = n < 1e12 ? n * 1000 : n;
+    else { const t = Date.parse(String(uText.resetAt)); if (Number.isFinite(t)) resetMs = t; }
+  }
+  if (resetMs) {
+    const bj = new Date(resetMs + 8 * 3600_000);
+    return { label: `${bj.getUTCMonth() + 1}月${bj.getUTCDate()}日重置`, iso: new Date(resetMs).toISOString() };
+  }
+  const sub = String(uText.subtitle || "");
+  const m = sub.match(/resets on\s+([A-Za-z]+)\s+(\d+)/i) || sub.match(/将于\s*(\d+)\s*月\s*(\d+)\s*日/);
+  if (m) {
+    const mn = /^\d+$/.test(m[1]) ? Number(m[1]) : MONTH_NUM[m[1].slice(0, 3).toLowerCase()];
+    const dn = /^\d+$/.test(m[1]) ? Number(m[2]) : Number(m[2]);
+    if (mn && dn) return { label: `${mn}月${dn}日重置`, iso: "" };
+  }
+  return { label: "按周期自动重置", iso: "" };
+}
+
+async function readRapport(access, cfg) {
+  const res = await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/rapport`, { headers: apiHeaders(access, cfg) }, 12_000);
+  if (res.status === 401) {
+    const e = makeUpstreamError("Today 成长积分接口返回 401", 401);
+    e.expired = true;
+    throw e;
+  }
+  if (!res.ok) throw makeUpstreamError(`读取成长积分失败 HTTP ${res.status}`, res.status);
+  const j = await res.json();
+  const rp = j?.data?.rapport || {};
+  const rawRules = Array.isArray(j?.data?.rules) ? j.data.rules : [];
+  return {
+    pts: Number(rp.currentPoints ?? 0) || 0,
+    level: String(rp.currentLevel?.name || ""),
+    rules: rawRules,
+  };
+}
+
+function fmtDateCn(dStr) {
+  const m = String(dStr || "").match(/([0-9]{4})[.\-/]([0-9]{1,2})[.\-/]([0-9]{1,2})/);
+  if (!m) return "";
+  return `${m[1]}-${String(Number(m[2])).padStart(2, "0")}-${String(Number(m[3])).padStart(2, "0")}`;
+}
+
+function isoFromDateLike(v) {
+  if (v == null || v === "") return "";
+  const n = Number(v);
+  let d;
+  if (Number.isFinite(n) && n > 0) d = new Date(n < 1e12 ? n * 1000 : n);
+  else d = new Date(String(v));
+  return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+}
+
+async function handleUsage(getAuth, client = null) {
+  try {
+    let cred = await getValidAuth(getAuth, false, client);
+    const cfg = regionConfigOf(cred);
+    await ensureOnboardingDone(cred, cfg);
+    let profile = await fetchAccountProfile(cred.access, cfg);
+    if (!profile.pricing) {
+      const refreshed = await handleRefresh(cred);
+      cred = { ...cred, ...refreshed };
+      const cfg2 = regionConfigOf(cred);
+      await ensureOnboardingDone(cred, cfg2);
+      const p2 = await fetchAccountProfile(cred.access, cfg2);
+      profile = { user: p2.user || profile.user, pricing: p2.pricing };
+    }
+    const st = profile.pricing || {};
+    const planLabel = translatePlanLabel(st.plan || "pro", cfg);
+    const u = st.usage && typeof st.usage === "object" ? st.usage : null;
+    const windows = [];
+
+    // 纯文本行严格只含 { name, display, aside: true }
+    const overallPct = Number(u?.progress);
+    const leftPct = Number.isFinite(overallPct) ? Math.max(0, Math.round(100 - overallPct)) : 100;
+    const rl = resetLabelCn(u || {});
+    const resetCn = rl.label !== "按周期自动重置" || rl.iso ? rl.label : "";
+    const resetIso = rl.iso || undefined;
+    windows.push({
+      name: "套餐额度",
+      display: u ? "本周期剩余 " + leftPct + "%" + (resetCn ? " · " + resetCn : "") : "套餐待激活",
+      aside: true,
+    });
+
+    // 有效期行（可选）
+    let validDate = "";
+    const mValidSub = String(u?.subtitle || "").match(/有效期至\s*([0-9]{4}[.\-/][0-9]{1,2}[.\-/][0-9]{1,2})/);
+    if (mValidSub) validDate = fmtDateCn(mValidSub[1]);
+    if (!validDate) {
+      const candIso = isoFromDateLike(u?.currentPeriodEndAt || st?.currentPeriodEndAt || u?.trialEndsAt || st?.trialEndsAt);
+      if (candIso) {
+        const bj = new Date(Date.parse(candIso) + 8 * 3600_000);
+        validDate = `${bj.getUTCFullYear()}-${String(bj.getUTCMonth() + 1).padStart(2, "0")}-${String(bj.getUTCDate()).padStart(2, "0")}`;
+      }
+    }
+    if (validDate) {
+      windows.push({ name: "有效期", display: "至 " + validDate + "（按月刷新）", aside: true });
+    }
+
+    // 成长积分行（读取失败不影响整体 usage）
+    try {
+      const rp = await readRapport(cred.access, cfg);
+      const doneN = rp.rules.filter((r) => r?.status === "completed").length;
+      const totalN = rp.rules.length;
+      const disp = rp.level
+        ? `当前 ${rp.pts} 分 · ${rp.level}（已完成 ${doneN}/${totalN} 项成长任务）`
+        : `当前 ${rp.pts} 分（已完成 ${doneN}/${totalN} 项成长任务）`;
+      windows.push({ name: "成长积分", display: disp, aside: true });
+    } catch {}
+
+    let balance;
+    if (u) {
+      const totalUsedText = String(u?.breakdown?.display?.totalUsedText || "");
+      const mRem = totalUsedText.match(/剩余\s*[^，,]+/);
+      const remPart = mRem ? mRem[0].trim() : `本周期剩余 ${leftPct}%`;
+      balance = remPart + (resetCn ? " · " + resetCn : "");
+    } else {
+      balance = "套餐待激活（可点击立即签到自动完成新手引导）";
+    }
+
+    const info = extractUserInfo(profile.user);
+    const userLabel = friendlyLabel(info, undefined, info.uid || cred.uid);
+
+    // 修正历史 uid 乱码账号名与套餐徽标（只在宿主 scope 内通过官方 client.auth.set 写当前精确子槽）
+    try {
+      const curAccId = String(cred.accountId || "");
+      const isUidName = /^[A-Za-z0-9]{20,}$/.test(curAccId) || (curAccId === String(cred.uid || "") && curAccId.length >= 16);
+      const needPlanFix = Boolean(st.plan) && String(cred.metadata?.plan || "") !== planLabel;
+      if ((isUidName || needPlanFix) && client?.auth?.set) {
+        const friendlyAcc = friendlyLabel(info, isUidName ? undefined : cred.accountId, info.uid || cred.uid);
+        if (friendlyAcc && (friendlyAcc !== curAccId || needPlanFix)) {
+          const nextAuth = {
+            ...cred,
+            accountId: friendlyAcc,
+            email: info.email || info.phoneMasked || cred.email || friendlyAcc,
+            metadata: { ...(cred.metadata || {}), plan: planLabel },
+          };
+          await client.auth.set({ path: { id: PROVIDER_ID }, body: nextAuth }).catch(() => {});
+        }
+      }
+    } catch {}
+
+    return {
+      plan: planLabel,
+      user: userLabel,
+      balance,
+      ...(resetIso ? { until: resetIso } : {}),
+      renew: st.accessPhase === "normal" ? "off" : "auto",
+      windows,
+      signIn: "kept",
+    };
+  } catch (e) {
+    return {
+      error: String(e?.message || e),
+      signIn: e?.expired ? "expired" : "kept",
+      windows: [],
+    };
+  }
+}
+
+const RAPPORT_ACTION_RULE_KEYS = {
+  "notification-enabled": ["notification_enabled", "notification-enabled"],
+  "discord-joined": ["discord_join_reported", "discord_joined", "discord-joined"],
+};
+
+async function handleCheckin(getAuth, client = null) {
+  const soonIso = () => new Date(Date.now() + 30 * 60_000).toISOString();
+  let cred;
+  try {
+    cred = await getValidAuth(getAuth, false, client);
+  } catch (e) {
+    return {
+      outcome: "failed",
+      signIn: e?.expired ? "expired" : "kept",
+      message: "登录凭证暂不可用，稍后重试",
+      until: soonIso(),
+    };
+  }
+  const cfg = regionConfigOf(cred);
+  await ensureOnboardingDone(cred, cfg);
+
+  let before;
+  try {
+    before = await readRapport(cred.access, cfg);
+  } catch (e) {
+    const is401 = e?.status === 401 || e?.expired;
+    return {
+      outcome: "failed",
+      signIn: is401 ? "expired" : "kept",
+      message: is401 ? "登录已过期" : "成长积分读取失败，稍后重试",
+      until: soonIso(),
+    };
+  }
+
+  const actions = ["notification-enabled", "discord-joined"];
+  const toReport = [];
+  for (const action of actions) {
+    const keys = RAPPORT_ACTION_RULE_KEYS[action] || [action];
+    const matched = before.rules.filter((r) => r && keys.includes(r.key));
+    const allCompleted = matched.length > 0 && matched.every((r) => r.status === "completed");
+    if (!allCompleted) toReport.push(action);
+  }
+
+  for (let i = 0; i < toReport.length; i++) {
+    if (i > 0) await sleep(600);
+    try {
+      await fetchWithTimeout(`${cfg.apiBaseUrl}/v1/rapport/actions/${toReport[i]}`, {
+        method: "POST",
+        headers: apiHeaders(cred.access, cfg, { "Content-Type": "application/json" }),
+        body: "{}",
+      }, 12_000);
+    } catch {}
+  }
+
+  const nextAt = nextBeijingEarlyMorning();
+  if (toReport.length > 0) {
+    await sleep(600);
+    try {
+      const after = await readRapport(cred.access, cfg);
+      const delta = Math.max(0, (after.pts || 0) - (before.pts || 0));
+      if (delta > 0) {
+        return {
+          outcome: "claimed",
+          credit: delta,
+          message: "已领取成长积分 +" + delta + "（当前共 " + after.pts + " 分）",
+          signIn: "kept",
+          until: nextAt,
+        };
+      }
+      return {
+        outcome: "done",
+        credit: 0,
+        message: "成长任务积分已领（当前 " + after.pts + " 分），日常对话自动累积成长积分",
+        signIn: "kept",
+        until: nextAt,
+      };
+    } catch (e) {
+      const is401 = e?.status === 401 || e?.expired;
+      return {
+        outcome: "failed",
+        signIn: is401 ? "expired" : "kept",
+        message: is401 ? "登录已过期" : "成长积分复核失败，稍后重试",
+        until: soonIso(),
+      };
+    }
+  }
+
+  return {
+    outcome: "done",
+    credit: 0,
+    message: "成长任务积分已领（当前 " + before.pts + " 分），日常对话自动累积成长积分",
+    signIn: "kept",
+    until: nextAt,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 登录方式 1：手机验证码（国内区 method:"code"）
+// ---------------------------------------------------------------------------
+function phoneOtpMethod() {
+  return {
+    type: "oauth",
+    label: "Today 手机验证码登录（国内区）",
+    prompts: [
+      {
+        type: "text", key: "phone", message: "手机号（11 位，可不带 +86）", placeholder: "13800138000",
+        validate: (v) => {
+          const p = String(v || "").replace(/^\+?86/, "").replace(/\s+/g, "").trim();
+          return /^1\d{10}$/.test(p) ? undefined : "请输入 11 位中国大陆手机号";
+        },
+      },
+    ],
+    async authorize(inputs) {
+      const phone = String(inputs?.phone || "").replace(/^\+?86/, "").replace(/\s+/g, "").trim();
+      if (!/^1\d{10}$/.test(phone)) throw new Error("请输入有效的 11 位手机号");
+      const cfg = REGIONS.cn;
+      const fullPhone = `+86${phone}`;
+      let res;
+      try {
+        res = await fetchWithTimeout(`${cfg.authBaseUrl}/api/auth/phone-number/send-otp`, {
+          method: "POST",
+          headers: authHeaders(cfg, { contentType: "application/json" }),
+          body: JSON.stringify({ phoneNumber: phone }),
+        }, 20_000);
+      } catch (e) {
+        throw new Error(`发送验证码网络失败: ${e?.message || e}`);
+      }
+      const txt = await res.text();
+      if (!res.ok) throw new Error(`发送验证码失败 (HTTP ${res.status}): ${txt.slice(0, 200)}`);
+      return {
+        url: "",
+        method: "code",
+        instructions: `验证码已发送至 ${fullPhone}，请输入 6 位短信验证码完成登录（无需打开浏览器）。`,
+        async callback(code) {
+          try {
+            const cleanCode = String(typeof code === "object" && code !== null ? (code.code || code.value || "") : code || "").trim();
+            if (!cleanCode) return { type: "failed", error: "请输入短信验证码" };
+            const vr = await fetchWithTimeout(`${cfg.authBaseUrl}/api/auth/phone-number/verify`, {
+              method: "POST",
+              headers: authHeaders(cfg, { contentType: "application/json" }),
+              body: JSON.stringify({ phoneNumber: phone, code: cleanCode }),
+            }, 20_000);
+            const vtxt = await vr.text();
+            let vj = null;
+            try { vj = JSON.parse(vtxt); } catch {}
+            const sessionToken = vj?.token || extractSessionToken(vr.headers.get("set-cookie") || "");
+            if (!vr.ok || !sessionToken) {
+              return { type: "failed", error: `验证码校验失败: ${vj?.message || vtxt.slice(0, 180)}` };
+            }
+            const got = await sessionToApiJwt({ sessionToken, cfg });
+            await ensureOnboardingDone(got.access, cfg);
+            const profile = await fetchAccountProfile(got.access, cfg);
+            const base = mergeTokens({}, got, profile);
+            base.accountId = base.accountId || phone;
+            return { ...base, type: "success" };
+          } catch (e) {
+            return { type: "failed", error: `Today 登录失败: ${e?.message || e}` };
+          }
+        },
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 登录方式 2：独立 Google Chrome 网页登录（国内 / 国际可选 prompts）
+// 打开官网登录页，CDP 轮询 Storage.getCookies 抓 better-auth.session_token，
+// 抓到后自动关窗，callback 中换 API JWT 返回。
+// ---------------------------------------------------------------------------
+function chromeWebLoginMethod() {
+  return {
+    type: "oauth",
+    label: "Today 独立 Chrome 网页登录（国内 / 国际）",
+    prompts: [
+      {
+        type: "select", key: "region", message: "选择 Today 服务区",
+        options: [
+          { label: "国内区（todayai.cn）", value: "cn" },
+          { label: "国际区（today.ai）", value: "oversea" },
+        ],
+      },
+    ],
+    async authorize(inputs) {
+      const cfg = REGIONS[inputs?.region === "oversea" ? "oversea" : "cn"];
+      const state = crypto.randomBytes(16).toString("hex");
+      let taskResolve, taskReject;
+      const task = new Promise((res, rej) => { taskResolve = res; taskReject = rej; });
+      task.catch(() => {}); // 防未处理 rejection
+
+      // 自开 Chrome，走独立临时 profile（位于 D:/MagpieData/chrome-login-tmp 或环境变量目录）
+      let win = null;
+      const pkce = makePkce();
+      const redirectUri = cfg.oauthRedirectUri;
+      const authUrl = buildAuthCodeUrl(cfg, { redirectUri, challenge: pkce.challenge, state });
+
+      const loginJob = (async () => {
+        try {
+          win = await launchChromeWindow({ startUrl: authUrl, namespace: `today-${cfg.region}`, rootDir: process.env.MAGPIE_TODAY_DATA_DIR || "D:/MagpieData/today" });
+          const deadline = Date.now() + 300_000;
+          let sessionToken = "";
+          let oauthCode = null;
+
+          while (Date.now() < deadline) {
+            // 优先检查页面是否已跳到 today-connector://auth/callback?code=...
+            try {
+              const r = await globalThis.fetch(`http://127.0.0.1:${win.port}/json/list`);
+              const list = await r.json();
+              for (const t of (Array.isArray(list) ? list : [])) {
+                const u = String(t?.url || "");
+                if (u.startsWith("today-connector://") && u.includes("code=")) {
+                  oauthCode = new URL(u).searchParams.get("code");
+                  if (oauthCode) break;
+                }
+              }
+            } catch {}
+            if (oauthCode) break;
+            // 同时检查登录后写下的 session_token Cookie
+            try {
+              const cookies = await cdpGetCookies(win.port);
+              for (const c of cookies) {
+                if (/session_token$/i.test(c.name) && c.value) {
+                  sessionToken = c.value;
+                  break;
+                }
+              }
+            } catch {}
+            if (sessionToken) break;
+            await new Promise((r) => setTimeout(r, 1200));
+          }
+          if (oauthCode) {
+            const tok = await exchangeAuthCode({ code: oauthCode, verifier: pkce.verifier, redirectUri, clientId: cfg.webOauthClientId, cfg });
+            await ensureOnboardingDone(tok.access, cfg);
+            const profile = await fetchAccountProfile(tok.access, cfg);
+            taskResolve({ got: tok, profile });
+            return;
+          }
+          if (!sessionToken) throw new Error("Today 网页登录超时，未获取到 session_token");
+          const got = await sessionToApiJwt({ sessionToken, cfg });
+          await ensureOnboardingDone(got.access, cfg);
+          const profile = await fetchAccountProfile(got.access, cfg);
+          taskResolve({ got, profile });
+        } catch (e) {
+          taskReject(e);
+        }
+      })();
+      loginJob.catch(() => {});
+
+      return {
+        url: "",
+        method: "auto",
+        opened: true,
+        instructions: `已启动独立 Google Chrome 窗口，请在窗口内完成 Today（${cfg.region === "cn" ? "国内区" : "国际区"}）登录；登录成功后窗口会自动关闭。`,
+        async callback() {
+          try {
+            const { got, profile } = await task;
+            const base = mergeTokens({}, got, profile);
+            return { ...base, type: "success" };
+          } catch (e) {
+            return { type: "failed", error: `Today 网页登录失败: ${e?.message || e}` };
+          } finally {
+            if (win) { await win.close().catch(() => {}); win = null; }
+          }
+        },
+      };
+    },
+  };
+}
+
+// 本地回环监听（仅在授权期间存活，close() 关闭服务器）
+function startLoopbackListener() {
+  return new Promise((resolve, reject) => {
+    let result = null;
+    const srv = http.createServer((req, res) => {
+      try {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/callback") {
+          const code = u.searchParams.get("code");
+          const error = u.searchParams.get("error");
+          result = code ? { code } : { error: error || "missing code" };
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end("<html><body style='font-family:sans-serif;padding:40px'>Today 授权已返回，可以关闭此页面。</body></html>");
+        } else {
+          res.writeHead(404); res.end();
+        }
+      } catch { res.writeHead(500); res.end(); }
+    });
+    srv.listen(0, "127.0.0.1", () => {
+      resolve({ port: srv.address().port, get result() { return result; }, close: () => new Promise((r) => srv.close(() => r())) });
+    });
+    srv.on("error", reject);
+  });
+}
+
+function makePkce() {
+  const verifier = b64url(crypto.randomBytes(48));
+  const challenge = b64url(crypto.createHash("sha256").update(verifier).digest());
+  return { verifier, challenge };
+}
+
+function buildAuthCodeUrl(cfg, { redirectUri, challenge, state }) {
+  const u = new URL("/api/auth/oauth2/authorize", cfg.authBaseUrl);
+  u.searchParams.set("client_id", cfg.webOauthClientId);
+  u.searchParams.set("redirect_uri", redirectUri);
+  u.searchParams.set("response_type", "code");
+  u.searchParams.set("scope", OAUTH_SCOPE);
+  u.searchParams.set("state", state);
+  u.searchParams.set("code_challenge", challenge);
+  u.searchParams.set("code_challenge_method", "S256");
+  u.searchParams.set("resource", cfg.audience);
+  return u.href;
+}
+
+async function exchangeAuthCode({ code, verifier, redirectUri, clientId, cfg }) {
+  const body = new URLSearchParams({
+    grant_type: "authorization_code",
+    client_id: clientId,
+    code,
+    redirect_uri: redirectUri,
+    code_verifier: verifier,
+    resource: cfg.audience,
+  });
+  const r = await fetchWithTimeout(`${cfg.authBaseUrl}/api/auth/oauth2/token`, {
+    method: "POST", headers: authHeaders(cfg, { contentType: "application/x-www-form-urlencoded" }), body: body.toString(),
+  }, 25_000);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.access_token) throw new Error(`授权码换 token 失败 HTTP ${r.status}: ${j.message || j.error || ""}`);
+  const rt = j.refresh_token || "";
+  return {
+    source: "oauth2",
+    access: j.access_token,
+    refresh: rt,
+    refreshCredential: rt,
+    expires: jwtExpiresAtMs(j.access_token, Date.now() + Number(j.expires_in || 3600) * 1000) - EXPIRY_SKEW_MS,
+    oauthClientId: clientId,
+    authBaseUrl: cfg.authBaseUrl,
+    apiBaseUrl: cfg.apiBaseUrl,
+    audience: cfg.audience,
+    region: cfg.region,
+  };
+}
+
+// 简单 CDP 命令发送（一次连接一次命令）
+function cdpSendCommand(port, method, params = {}) {
+  return new Promise(async (resolve, reject) => {
+    let wsUrl = null;
+    try {
+      const r = await globalThis.fetch(`http://127.0.0.1:${port}/json/list`);
+      const list = await r.json();
+      const page = (list || []).find((t) => t.type === "page") || (list || [])[0];
+      wsUrl = page?.webSocketDebuggerUrl;
+      if (!wsUrl) {
+        const v = await globalThis.fetch(`http://127.0.0.1:${port}/json/version`).then((x) => x.json());
+        wsUrl = v.webSocketDebuggerUrl;
+      }
+    } catch (e) { return reject(e); }
+    if (!globalThis.WebSocket) return reject(new Error("当前运行时无 WebSocket"));
+    const ws = new globalThis.WebSocket(wsUrl);
+    const timer = setTimeout(() => { try { ws.close(); } catch {} reject(new Error("CDP 超时")); }, 5000);
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method, params }));
+    ws.onmessage = (ev) => {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.id === 1) {
+          clearTimeout(timer);
+          try { ws.close(); } catch {}
+          resolve(m.result || {});
+        }
+      } catch {}
+    };
+    ws.onerror = (e) => { clearTimeout(timer); try { ws.close(); } catch {} reject(new Error("CDP 连接失败")); };
+  });
+}
+async function cdpGetCookies(port) {
+  const r = await cdpSendCommand(port, "Storage.getCookies", {});
+  return r.cookies || [];
+}
+async function cdpNavigate(port, url) {
+  await cdpSendCommand(port, "Page.navigate", { url });
+}
+
+// ---------------------------------------------------------------------------
+// 登录方式 3：一键导入本机 Today 桌面端登录态
+// 读取 ~/.config/today/credentials.*.json（只读！绝不写原文件），
+// 用 refreshCredential 在线换新 accessToken 后返回凭证，绝不把过期 access 写槽。
+// ---------------------------------------------------------------------------
+function readLocalDesktopCredentials(preferRegion) {
+  const dir = process.env.TODAY_DESKTOP_CONFIG_DIR || path.join(os.homedir(), ".config", "today");
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((f) => /^credentials\..+\.json$/.test(f)).map((f) => path.join(dir, f));
+  } catch {
+    throw new Error(`未找到本机 Today 桌面端凭据目录 ${dir}`);
+  }
+  const records = [];
+  for (const f of files) {
+    try {
+      const j = JSON.parse(fs.readFileSync(f, "utf8"));
+      if (j?.refreshCredential && j?.user?.id) records.push({ ...j, _file: f });
+    } catch {}
+  }
+  if (!records.length) throw new Error(`在 ${dir} 中未读到有效的 credentials.*.json`);
+  records.sort((a, b) => (preferRegion && a.region === preferRegion ? -1 : 0) - (preferRegion && b.region === preferRegion ? -1 : 0));
+  return records;
+}
+
+function desktopImportMethod() {
+  return {
+    type: "oauth",
+    label: "一键导入本机 Today 桌面端登录态（refreshCredential 在线换票）",
+    prompts: [
+      {
+        type: "select", key: "region", message: "选择导入哪个区的桌面端登录态",
+        options: [
+          { label: "国内区（cn，auth.todayai.cn）", value: "cn" },
+          { label: "国际区（oversea，auth.today.ai）", value: "oversea" },
+        ],
+      },
+    ],
+    async authorize(inputs) {
+      const region = inputs?.region === "oversea" ? "oversea" : "cn";
+      return {
+        url: "",
+        method: "auto",
+        instructions: "正在只读读取本机 ~/.config/today/credentials.*.json，并用 refreshCredential 在线换取新的 accessToken…",
+        async callback() {
+          try {
+            const records = readLocalDesktopCredentials(region);
+            // 先尝试指定 region 的记录，失败再尝试另一条（兼容本机仅有一区凭证的情况）
+            const ordered = [
+              ...records.filter((r) => r.region === region),
+              ...records.filter((r) => r.region !== region),
+            ];
+            let lastErr = null;
+            for (const rec of ordered) {
+              try {
+                const cfg = {
+                  ...(REGIONS[rec.region] || REGIONS.cn),
+                  authBaseUrl: rec.authBaseUrl || (REGIONS[rec.region] || REGIONS.cn).authBaseUrl,
+                  apiBaseUrl: rec.apiBaseUrl || (REGIONS[rec.region] || REGIONS.cn).apiBaseUrl,
+                  audience: rec.audience || (REGIONS[rec.region] || REGIONS.cn).audience,
+                  oauthClientId: rec.oauthClientId || (REGIONS[rec.region] || REGIONS.cn).oauthClientId,
+                };
+                const got = await refreshOAuth2Credential({
+                  refreshCredential: rec.refreshCredential,
+                  clientId: rec.oauthClientId || cfg.oauthClientId,
+                  cfg,
+                });
+                await ensureOnboardingDone(got.access, cfg);
+                const profile = await fetchAccountProfile(got.access, cfg);
+                const merged = mergeTokens({}, got, profile);
+                merged.email = merged.email || rec.user?.email;
+                merged.uid = merged.uid || (rec.user?.id ? String(rec.user.id) : merged.uid);
+                merged.metadata.desktopSourceFile = rec._file;
+                // 若发生了 RT 轮换，额外备份到数据目录便于审计恢复（绝不改 ~/.config/today 原文件）
+                if (got.refresh !== rec.refreshCredential) {
+                  try {
+                    const bakDir = path.join(dataDir(), "rotated-backups");
+                    fs.mkdirSync(bakDir, { recursive: true });
+                    fs.writeFileSync(path.join(bakDir, `rotated-${got.region}-${Date.now()}.json`), JSON.stringify({
+                      ...rec, refreshCredential: got.refresh, accessToken: got.access, accessTokenExpiresAt: got.expires + EXPIRY_SKEW_MS,
+                    }, null, 2), { mode: 0o600 });
+                  } catch {}
+                }
+                return { ...merged, type: "success" };
+              } catch (e) { lastErr = e; }
+            }
+            return { type: "failed", error: `本机桌面端 refreshCredential 换票失败（可能已被桌面端轮换，请在桌面端重新登录后再导入）：${lastErr?.message || "未知错误"}` };
+          } catch (e) {
+            return { type: "failed", error: e?.message || String(e) };
+          }
+        },
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 登录方式 4：粘贴 Session Cookie 或 refreshCredential / accessToken 登录
+// ---------------------------------------------------------------------------
+function pasteCredentialMethod() {
+  return {
+    type: "oauth",
+    label: "Today 粘贴 Session Cookie / refreshCredential 登录",
+    prompts: [
+      {
+        type: "select", key: "region", message: "服务区",
+        options: [
+          { label: "国内区（todayai.cn）", value: "cn" },
+          { label: "国际区（today.ai）", value: "oversea" },
+        ],
+      },
+      { type: "password", key: "credential", message: "粘贴 better-auth.session_token Cookie、43 位 refreshCredential 或有效 JWT（可选填 client_id）",
+        placeholder: "__Secure-better-auth.session_token=... 或 refreshCredential", validate: (v) => String(v || "").trim() ? undefined : "请粘贴凭证" },
+    ],
+    async authorize(inputs) {
+      const cfg = REGIONS[inputs?.region === "oversea" ? "oversea" : "cn"];
+      const raw = String(inputs?.credential || "").trim();
+      return {
+        url: "",
+        method: "auto",
+        instructions: "正在校验粘贴的 Today 凭证并换取 API accessToken…",
+        async callback() {
+          try {
+            // 1) Cookie / session token
+            if (raw.includes("session_token") || (!raw.startsWith("eyJ") && raw.length > 50)) {
+              const st = extractSessionToken(raw);
+              try {
+                const got = await sessionToApiJwt({ sessionToken: st, cfg });
+                await ensureOnboardingDone(got.access, cfg);
+                const profile = await fetchAccountProfile(got.access, cfg);
+                return { ...mergeTokens({}, got, profile), type: "success" };
+              } catch (e) {
+                // 若不是 session 而是长 refreshCredential，继续走 OAuth2 换票
+                if (e?.status !== 400 && e?.status !== 401 && raw.includes("session_token")) throw e;
+              }
+            }
+            // 2) OAuth2 refreshCredential（43 位不透明 token）
+            if (!raw.startsWith("eyJ")) {
+              const got = await refreshOAuth2Credential({ refreshCredential: raw, clientId: cfg.oauthClientId, cfg });
+              await ensureOnboardingDone(got.access, cfg);
+              const profile = await fetchAccountProfile(got.access, cfg);
+              return { ...mergeTokens({}, got, profile), type: "success" };
+            }
+            // 3) 直接粘贴 JWT accessToken（必须未过期）
+            const exp = jwtExpiresAtMs(raw, 0);
+            if (exp <= Date.now() + 5000) throw new Error("粘贴的 JWT accessToken 已过期，请改用 refreshCredential 或 Session Cookie");
+            const cfg2 = regionFromCred({ metadata: {} });
+            void cfg2;
+            await ensureOnboardingDone(raw, cfg);
+            const profile = await fetchAccountProfile(raw, cfg);
+            const got = {
+              source: "oauth2", access: raw, refresh: "", refreshCredential: "", expires: exp - EXPIRY_SKEW_MS,
+              oauthClientId: cfg.oauthClientId, authBaseUrl: cfg.authBaseUrl, apiBaseUrl: cfg.apiBaseUrl, audience: cfg.audience, region: cfg.region,
+            };
+            return { ...mergeTokens({}, got, profile), type: "success" };
+          } catch (e) {
+            return { type: "failed", error: `Today 凭证校验失败: ${e?.message || e}` };
+          }
+        },
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 插件工厂：仅导出这一个插件工厂函数（辅助函数挂到 _internal 普通对象）
+// ---------------------------------------------------------------------------
+export async function TodayPlugin(input = {}, options = {}) {
+  const client = input?.client || options?.client;
+  const defaultModels = toProviderModels(FALLBACK_MODELS);
+  return {
+    async config(config) {
+      config.provider ??= {};
+      const was = config.provider[PROVIDER_ID] ?? {};
+      config.provider[PROVIDER_ID] = { name: PROVIDER_NAME, npm: "@ai-sdk/openai-compatible", api: REGIONS.cn.apiBaseUrl, ...was, models: { ...defaultModels, ...(was.models ?? {}) } };
+    },
+    provider: {
+      id: PROVIDER_ID,
+      npm: "@ai-sdk/openai-compatible",
+      name: PROVIDER_NAME,
+      api: REGIONS.cn.apiBaseUrl,
+      async models(provider, { auth } = {}) {
+        if (!auth || auth.type !== "oauth") return provider.models || defaultModels;
+        try {
+          const cred = await getValidAuth(async () => auth, false, client);
+          const cfg = regionConfigOf(cred);
+          const { models } = await fetchLiveModels(cred, cfg);
+          if (!models.length) return provider.models || defaultModels;
+          const out = toProviderModels(models);
+          // 保留 Magpie 配置里已有的同名模型附加字段
+          for (const [k, v] of Object.entries(provider.models || {})) {
+            if (out[k]) {
+              // 合并旧的上下文/模态等配置字段，但倍率与中文显示名始终以插件最新计算的为准
+              out[k] = { ...out[k], ...v, name: out[k].name, rate: out[k].rate, tag: out[k].tag || "", id: k };
+            }
+          }
+          return out;
+        } catch (e) {
+          const err = new Error(e?.message || String(e));
+          err.signIn = e?.expired ? "expired" : "kept";
+          if (e?.expired) throw err;
+          return provider.models || defaultModels;
+        }
+      },
+    },
+    auth: {
+      provider: PROVIDER_ID,
+      refreshLead: REFRESH_LEAD_MS,
+      methods: [
+        phoneOtpMethod(),
+        chromeWebLoginMethod(),
+        desktopImportMethod(),
+        pasteCredentialMethod(),
+      ],
+      async refresh(auth) {
+        return handleRefresh(auth);
+      },
+      async usage(getAuth) {
+        return handleUsage(getAuth, client);
+      },
+      async checkin(getAuth) {
+        return handleCheckin(getAuth, client);
+      },
+      async loader(getAuth) {
+        return {
+          baseURL: `${REGIONS.cn.apiBaseUrl}/v1`,
+          apiKey: "today",
+          async fetch(input, init = {}) {
+            let url = "";
+            if (typeof input === "string") url = input;
+            else if (input instanceof URL) url = input.href;
+            else url = input?.url || "";
+
+            // 非聊天请求（如 /models）直接透传到区域 API 并带当前 access token
+            const pathname = (() => { try { return new URL(url).pathname; } catch { return url; } })();
+            if (!/\/chat\/completions\/?$/.test(pathname)) {
+              if (/\/models\/?$/.test(pathname)) {
+                try {
+                  const cred = await getValidAuth(getAuth, false, client);
+                  const cfg = regionConfigOf(cred);
+                  const { models } = await fetchLiveModels(cred, cfg);
+                  return new Response(JSON.stringify({
+                    object: "list",
+                    data: models.map((m) => ({ id: m.id, object: "model", created: 1767225600, owned_by: "today" })),
+                  }), { status: 200, headers: { "Content-Type": "application/json" } });
+                } catch {
+                  return new Response(JSON.stringify({
+                    object: "list",
+                    data: FALLBACK_MODELS.map((m) => ({ id: m.id, object: "model", created: 1767225600, owned_by: "today" })),
+                  }), { status: 200, headers: { "Content-Type": "application/json" } });
+                }
+              }
+              const cred0 = await getValidAuth(getAuth, false, client).catch(() => null);
+              if (cred0) await ensureOnboardingDone(cred0, regionConfigOf(cred0));
+              const target = `${REGIONS.cn.apiBaseUrl}${pathname}`;
+              return globalThis.fetch(target, { ...(init || {}), headers: { ...(init?.headers || {}), ...(cred0 ? { Authorization: `Bearer ${cred0.access}` } : {}) } });
+            }
+
+            let body = {};
+            try {
+              const raw = typeof init?.body === "string" ? init.body : input instanceof Request ? await input.clone().text() : "{}";
+              body = JSON.parse(raw || "{}");
+            } catch {
+              return jsonErrorResponse(400, "请求体不是有效 JSON");
+            }
+            let cred;
+            try {
+              cred = await getValidAuth(getAuth, false, client);
+            } catch (e) {
+              return jsonErrorResponse(e?.status || 401, e?.message || "Today 登录已失效", e?.expired ? "expired" : "kept");
+            }
+            const cfg = regionConfigOf(cred);
+            const model = body.model || "mode.balanced";
+            const stream = body.stream === true;
+
+            const runOnce = async (c) => runTodayConversation({
+              body, model, access: c.access, auth: c, cfg: regionConfigOf(c),
+              signal: init?.signal || (input instanceof Request ? input.signal : undefined),
+            });
+
+            try {
+              let result;
+              try {
+                result = await runOnce(cred);
+              } catch (e) {
+                // 401 时自动强制 refresh 一次重试；其他错误（403/429/5xx）直接返回且保留登录
+                if (e?.status === 401 || e?.expired) {
+                  const renewed = await handleRefresh(cred);
+                  result = await runOnce({ ...cred, ...renewed });
+                } else throw e;
+              }
+              const allowedNames = Array.isArray(body.tools) ? new Set(body.tools.map((t) => (t.function || t)?.name).filter(Boolean)) : null;
+              return buildOpenAiResponse({ text: result.text, model, stream, allowedNames, toolChoice: body.tool_choice, promptTokens: result.promptTokens });
+            } catch (e) {
+              const st = Number(e?.status || 502);
+              const signIn = e?.expired || st === 401 ? "expired" : "kept";
+              return jsonErrorResponse(st >= 400 && st < 600 ? st : 502, e?.message || String(e), signIn);
+            }
+          },
+        };
+      },
+    },
+  };
+}
+
+export const _internal = {
+  PROVIDER_ID,
+  REGIONS,
+  REGIONS_LIST: Object.values(REGIONS),
+  inflightRefreshes, latestRenewedMap, getValidAuth,
+  dataDir,
+  nextBeijingEarlyMorning,
+  isTokenRefused,
+  signInAwareError,
+  jwtExpiresAtMs,
+  extractSessionToken,
+  refreshOAuth2Credential,
+  sessionToApiJwt,
+  fetchAccountProfile,
+  mergeTokens,
+  handleRefresh,
+  handleUsage,
+  handleCheckin,
+  readRapport,
+  ensureOnboardingDone,
+  switchModelOptionIfNeeded,
+  onboardingCache,
+  switchModelCache,
+  extractUserInfo,
+  friendlyLabel,
+  buildTodayPrompt,
+  extractToolCalls,
+  extractMessageText,
+  isMessageFinal,
+  listItemsFromResponse,
+  runTodayConversation,
+  buildOpenAiResponse,
+  isTodayOwnReply,
+  estimateTokenCount,
+  buildTodayPrompt,
+  fetchLiveModels,
+  toProviderModels,
+  readLocalDesktopCredentials,
+  phoneOtpMethod,
+  chromeWebLoginMethod,
+  desktopImportMethod,
+  pasteCredentialMethod,
+};
