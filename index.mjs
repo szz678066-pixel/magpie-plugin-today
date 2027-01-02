@@ -671,7 +671,7 @@ function buildTodayPrompt(body) {
   let blocks = [];
   // 1.0.21: Today's own agent persona answers first ("这边是 Today 助手，不是 Claude Code")
   // unless the bridge says plainly what this endpoint is and that tools are the only way out.
-  if (allowTools) blocks.push(`[运行环境]\n你正在为一个纯文本 API 请求做一次性同步补全。此请求没有后台任务、不会异步执行、也不会稍后自动回调——你的全部输出就是这一条文本，客户端立即按文本处理。\n- 禁止启动或模拟任何「云端任务 / 后台执行 / 稍后汇报」流程。严禁输出「任务已启动」「正在读取」「仍在进行中」「完成后发给你」「读完后汇报」这类异步进度话术，说了没人会替你做。\n- 你需要外部信息（读文件、查命令、看目录等）的唯一方式，是在这一条文本里直接输出工具调用标签，由客户端同步执行后在下一条消息把结果交给你：\n<tool_call>{"name":"工具名","arguments":{...}}</tool_call>\n- 本次可用工具名：${(body.tools.map((t) => (t.function || t)?.name).filter(Boolean)).join("、")}。工具名和参数必须照抄上面的名单。\n- 输出要求：不要 <think> 思考标签、不要解释你要做什么、不要输出裸 JSON 或代码围栏包裹工具调用。需要信息就直接吐标签；不需要信息就直接给最终文字答案。`);
+  if (allowTools) blocks.push(`[运行环境·角色与协议]\n你是客户端调用的函数生成器。你当前会话里没有任何可直接调用的平台工具（不要调用你环境里的 ToolSearch、Read、Bash 等内部工具，不要尝试在平台侧执行任何操作）。\n- 下面「可用工具定义」列出的工具，都是运行在用户外部客户端上的函数，不在你的运行环境里。你在自己的环境里执行它们必然报 "Tool xxx is not available"——这是正常的，因为你的职责是输出调用指令文本，不是亲自执行。\n- 调用方式（唯一合法格式）：在你的回复正文里原样输出以下标签文本，一个字都不能变：\n<tool_call>{"name":"工具名","arguments":{...}}</tool_call>\n- 客户端解析到这个标签后会替你真正执行，并在下一条消息以「工具结果」发回给你。多轮直到任务完成后，你再用纯文字总结答案。\n- 本次可用工具名（name 字段只能取这些）：${(body.tools.map((t) => (t.function || t)?.name).filter(Boolean)).join("、")}。\n- 严禁行为：不要真的去调用平台工具；不要说「我刚才调用了…但报错 Tool … is not available」；不要说「我用 ToolSearch 查找」；不要输出任务启动/仍在进行中等后台进度；不要输出 <think>。\n- 若用户明确要求使用工具，直接输出上述 <tool_call> 标签即可（标签前可加一句简短说明，如「好的」），除此之外不要输出多余内容。`);
   if (sysLines.length) blocks.push(`[系统指令]\n${sysLines.join("\n\n")}`);
   if (conv.length) blocks.push(`[对话历史与最新上下文]\n${conv.join("\n\n")}`);
   if (allowTools) {
@@ -696,7 +696,7 @@ function buildTodayPrompt(body) {
   const costOf = (s) => (charBudget > 0 ? String(s).length : estimateTokenCount(s));
   const budget = charBudget > 0 ? charBudget : tokenBudget;
   const head = blocks[0] || "";
-  const runBlock = allowTools ? blocks.find((b) => b.startsWith("[运行环境]")) : null;
+  const runBlock = allowTools ? blocks.find((b) => b.startsWith("[运行环境")) : null;
   const sysBlock = sysLines.length ? blocks.find((b) => b.startsWith("[系统指令]")) : null;
   const toolsBlock = allowTools ? blocks.find((b) => b.startsWith("[可用工具定义]")) : null;
   const tailTask = blocks[blocks.length - 1];
@@ -804,7 +804,7 @@ function isPersonaRefusalPrefix(text) {
   if (isPersonaOrNonActionReply(s)) return true;
   if (s.length <= 80 && /^(?:这边|您好|你好|嗨|哈喽|我是|很抱歉|抱歉|作为)[，,。.、\s]*(?:是|我是)?\s*(?:Today|今日|AI|人工智能|智能|一个|语言|助手)/.test(s)) return true;
   // 流式前导扣住：云端后台任务进度话术（"任务已启动/仍在进行中/稍后发给你"）绝不能当正文吐出，扣住后触发纠正重试
-  if (s.length <= 120 && !s.includes("<tool_call") && isNonActionFinalReply(s)) return true;
+  if (s.length <= 300 && !s.includes("<tool_call") && isNonActionFinalReply(s)) return true;
   // 流式前导扣住：模型说「让我来看看/我来读取」但尚未给出 <tool_call> 时先扣住，等最终结果或触发纠正重试
   if (s.length <= 80 && !s.includes("<tool_call") && /^(?:好的|好|行|嗯)?[，,。.、\s]*(?:让我|我来|我将|我会|先让我|接下来我|现在让我)/.test(s)) return true;
   if (/^(?:这边是|我是)?\s*Today\s*(?:助手|AI)/i.test(s)) return true;
@@ -823,6 +823,8 @@ function isNonActionFinalReply(text) {
   if (!s) return true;
   if (isPersonaOrNonActionReply(s)) return true;
   if (s.length <= 240 && /(?:让我|我来|我将|我会|先让我|接下来我|现在让我)[^。！？\n]{0,20}(?:看看|查看|检查|读取|分析|处理|修复|修改|构建|开始)/.test(s)) return true;
+  // 模型在平台侧自己调用工具失败后的汇报话术（"Tool Read is not available"、"我用 ToolSearch 查找"）→ 视为无效回复触发纠正
+  if (/Tool\s+[A-Za-z0-9_]+\s+is\s+not\s+available|ToolSearch|我没有找到.{0,8}(?:可用)?工具|无法访问本机文件/.test(s)) return true;
   // Today 平台云端 Agent 异步进度话术（后台任务话术，在纯文本桥里永远等不到它的回调）
   if (s.length <= 300 && /任务已启动|已启动.*任务|正在.{0,8}(?:读取|执行|处理|查询|检索)|仍在进行中|稍后.{0,6}(?:发给你|汇报|告诉你|反馈)|完成后.{0,8}(?:发给你|通知你|告诉你|回复你)|读完后.{0,10}(?:发给你|发你|告诉你)|拿到.{0,10}后.{0,6}(?:发给你|发你|告诉你)|处理完毕后|后台.{0,4}(?:运行|执行中)/.test(s)) return true;
   return false;
@@ -2996,7 +2998,7 @@ export async function TodayPlugin(input = {}, options = {}) {
                     return (async () => {
                       let emitted = false;
                       // 被外层扣住的拒绝/口头空话不算已发出，否则纠正重试永远不会触发
-                      const track = (t, fin) => { if (t && !isPersonaRefusalPrefix(t)) emitted = true; onDelta?.(t, fin); };
+                      const track = (t, fin) => { if (t && !isPersonaRefusalPrefix(t) && !isNonActionFinalReply(t)) emitted = true; onDelta?.(t, fin); };
                       let result = await runWith(track, body);
                       const lastRoleS = [...(body.messages || [])].reverse().find((m) => m && m.role !== "system" && m.role !== "developer")?.role;
                       const canRetryTools = effToolChoice !== "none" && allowedNames && allowedNames.size > 0;
