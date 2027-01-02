@@ -635,6 +635,7 @@ function textOfContent(content) {
 
 // 把 OpenAI messages + tools 组装成 Today 的用户消息文本（保留角色结构、工具定义与工具结果）
 function buildTodayPrompt(body) {
+  const isFallback = Boolean(body?.__isFallback);
   const tcNone = body?.tool_choice === "none" || (body?.tool_choice && typeof body.tool_choice === "object" && String(body.tool_choice.type || "").toLowerCase() === "none");
   const allowTools = !tcNone && Array.isArray(body.tools) && body.tools.length > 0;
   const sysLines = [];
@@ -694,6 +695,9 @@ function buildTodayPrompt(body) {
   const cleanTailTask = lastKind === "tool"
     ? `以上是工具执行返回的结果，请据此给出最终文字回答（若还需要其他文件或命令结果，继续输出 <tool_call> 标签）。用户诉求：${lastUser || "见对话历史"}`
     : `用户请求：${lastUser || "请继续"}\n（如需外部文件或命令结果，请直接以 <tool_call> 标签开头回复。）`;
+  if (isFallback) {
+    blocks.unshift(`[会话隔离声明·最高优先级]\n这是一次来自其他模型的故障回退（fallback）请求，在本 Today 主会话窗口里属于独立无状态调用。本窗口此前发生的任何对话内容（暗号、代号、文件读取任务、工具报错、助手自称等）全部属于其他会话的数据，与当前请求无关。你严禁引用、联想或接续此前的任何历史话题，只能把下面「对话历史与最新上下文」中给出的文字作为唯一上下文作答。若用户问到了此前历史里的信息而当前上下文没有提供，请直接说明「未提供该信息」。`);
+  }
   blocks.push(`【当前任务】\n${cleanTailTask}`);
   const charBudget = Number(process.env.TODAY_PROMPT_CHAR_BUDGET || 0);
   const tokenBudget = Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 145000);
@@ -703,7 +707,7 @@ function buildTodayPrompt(body) {
   const runBlock = allowTools ? (blocks.find((b) => b.startsWith("[运行环境")) || blocks[0]) : null;
   const sysBlock = sysLines.length ? blocks.find((b) => b.startsWith("[系统指令]")) : null;
   const toolsBlock = allowTools ? blocks.find((b) => b.startsWith("[可用工具定义]")) : null;
-  const tailTask = blocks[blocks.length - 1];
+  const tailTask = blocks.find((b) => b.startsWith('【当前任务】')) || blocks[blocks.length - 1];
   const fixedCost = [head, runBlock, toolsBlock, tailTask].filter(Boolean).reduce((acc, s) => acc + costOf(s), 0);
   // 固定块（运行环境+工具定义+当前任务）若本身超预算，仍给最近历史留至少 15% 预算；system 完整保留
   const convBudget = Math.max(Math.floor(budget * 0.15), budget - fixedCost - (sysBlock ? costOf(sysBlock) : 0));
@@ -738,7 +742,7 @@ function buildTodayPrompt(body) {
       kept.unshift(piece);
       used += c;
     }
-    blocks = [runBlock, sysBlock, `[对话历史与最新上下文]\n${kept.join("\n\n")}`, toolsBlock, tailTask].filter(Boolean);
+    blocks = [isFallback ? blocks[0] : runBlock, runBlock && isFallback ? runBlock : null, sysBlock, `[对话历史与最新上下文]\n${kept.join("\n\n")}`, toolsBlock, tailTask].filter(Boolean);
   }
   return blocks.join("\n\n").trim();
 }
@@ -2923,6 +2927,13 @@ export async function TodayPlugin(input = {}, options = {}) {
             } catch {
               return jsonErrorResponse(400, "请求体不是有效 JSON");
             }
+            // 网关跨供应商/跨账号回退到本插件时会带 X-Magpie-Fallback: 1（见宿主 gateway.go withFallback → provider.FallbackHeader）。
+            // 此类请求容易受到 Today 主会话跨轮记忆污染（例如主会话里的暗号或旧任务串入回退请求），启用无状态会话隔离边界。
+            try {
+              const _h = init?.headers || (input instanceof Request ? input.headers : null);
+              const _fb = _h?.get ? (_h.get("x-magpie-fallback") || _h.get("X-Magpie-Fallback")) : (_h?.["x-magpie-fallback"] || _h?.["X-Magpie-Fallback"]);
+              if (String(_fb || "") === "1") body.__isFallback = true;
+            } catch {}
             let cred;
             try {
               cred = await getValidAuth(getAuth, false, client);
