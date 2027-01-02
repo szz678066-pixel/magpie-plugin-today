@@ -671,16 +671,20 @@ function buildTodayPrompt(body) {
   let blocks = [];
   // 1.0.21: Today's own agent persona answers first ("这边是 Today 助手，不是 Claude Code")
   // unless the bridge says plainly what this endpoint is and that tools are the only way out.
-  if (allowTools) blocks.push(`[运行环境·角色与协议]\n你是客户端调用的函数生成器。你当前会话里没有任何可直接调用的平台工具（不要调用你环境里的 ToolSearch、Read、Bash 等内部工具，不要尝试在平台侧执行任何操作）。\n- 下面「可用工具定义」列出的工具，都是运行在用户外部客户端上的函数，不在你的运行环境里。你在自己的环境里执行它们必然报 "Tool xxx is not available"——这是正常的，因为你的职责是输出调用指令文本，不是亲自执行。\n- 调用方式（唯一合法格式）：在你的回复正文里原样输出以下标签文本，一个字都不能变：\n<tool_call>{"name":"工具名","arguments":{...}}</tool_call>\n- 客户端解析到这个标签后会替你真正执行，并在下一条消息以「工具结果」发回给你。多轮直到任务完成后，你再用纯文字总结答案。\n- 本次可用工具名（name 字段只能取这些）：${(body.tools.map((t) => (t.function || t)?.name).filter(Boolean)).join("、")}。\n- 严禁行为：不要真的去调用平台工具；不要说「我刚才调用了…但报错 Tool … is not available」；不要说「我用 ToolSearch 查找」；不要输出任务启动/仍在进行中等后台进度；不要输出 <think>。\n- 若用户明确要求使用工具，直接输出上述 <tool_call> 标签即可（标签前可加一句简短说明，如「好的」），除此之外不要输出多余内容。`);
+  if (allowTools) {
+    const firstTool = (body.tools[0]?.function || body.tools[0] || {}).name || "Read";
+    const toolNames = body.tools.map((t) => (t.function || t)?.name).filter(Boolean);
+    blocks.push(`[运行环境]\n你是外部编程客户端的函数调用生成器。当回复需要调用下方列出的外部函数时，你只负责生成调用指令文本，客户端收到后会立即执行并把结果发回给你。\n\n输出格式规范：\n<tool_call>{"name":"函数名","arguments":{参数JSON}}</tool_call>\n\n格式示例（请严格模仿标签包裹格式）：\n用户：帮我看一下 config.json 里有什么\n助手：<tool_call>{"name":"${firstTool}","arguments":{...}}</tool_call>\n\n规则：\n1. 可用函数名（name 取值范围）：${toolNames.join("、")}。\n2. 函数名必须在标签内 name 字段，参数放在 arguments 对象里，严格符合各函数的 JSON Schema。\n3. 若需要外部信息或操作，回复的第一行就直接以 <tool_call> 开头，只输出标签，不要附加其他说明文字。\n4. 回复直接呈现标签或最终答案，保持简洁。`);
+  }
   if (sysLines.length) blocks.push(`[系统指令]\n${sysLines.join("\n\n")}`);
   if (conv.length) blocks.push(`[对话历史与最新上下文]\n${conv.join("\n\n")}`);
   if (allowTools) {
     const defs = body.tools.map((t) => {
       const fn = t.function || t;
-      return `- ${fn.name}: ${fn.description || ""} 参数JSONSchema: ${JSON.stringify(fn.parameters || {})}`;
+      const shortDesc = String(fn.description || "").slice(0, 80);
+      return `- ${fn.name}: ${shortDesc} schema=${JSON.stringify(fn.parameters || {})}`;
     });
-    const firstTool = (body.tools[0]?.function || body.tools[0] || {}).name || "Read";
-  blocks.push(`[可用工具定义] 需要读文件、运行命令、搜索或使用任何外部信息时，必须输出工具调用块，格式为：\n<tool_call>{"name":"工具名","arguments":{...}}</tool_call>\n（工具名必须来自下表，参数符合 JSON Schema，禁止编造，禁止输出 JSON 代码围栏）。示例：\n<tool_call>{"name":"${firstTool}","arguments":{}}</tool_call>\n禁止回答「没有工具」「无法执行」「我是 AI 助手」。只有纯闲聊或纯解释、无需外部信息时才直接用自然语言回答：\n${defs.join("\n")}`);
+    blocks.push(`[可用工具定义]\n${defs.join("\n")}`);
   }
   const lastKind = (body?.messages || []).filter((m) => m && m.role !== "system" && m.role !== "developer" && !(m.role === "user" && String(textOfContent(m.content)).startsWith("【纠正】"))).slice(-1)[0]?.role || "user";
   const cue = lastKind === "tool"
@@ -688,15 +692,15 @@ function buildTodayPrompt(body) {
     : `请直接回应以上上下文中的最新诉求（以最后一条真实用户请求为准，遵循系统指令，不要复述本提示词模板）：${lastUser || "请继续"}`;
   // 若最后一轮是工具结果，指明用户最初/最近真实诉求，并要求继续推进直到完成或需要补充工具
   const cleanTailTask = lastKind === "tool"
-    ? `工具已执行并返回了上面的结果。请继续完成用户的请求：还需要更多信息就继续输出工具调用块；信息已足够就直接给出最终回答（不要复述工具返回的原始内容）。用户诉求：${lastUser || "见对话历史"}`
-    : `请直接回应用户的最新真实诉求（遵循系统指令；如需读文件/执行命令请立即输出工具调用块，不要只口头说要去做）：${lastUser || "请继续"}`;
+    ? `以上是工具执行返回的结果，请据此给出最终文字回答（若还需要其他文件或命令结果，继续输出 <tool_call> 标签）。用户诉求：${lastUser || "见对话历史"}`
+    : `用户请求：${lastUser || "请继续"}\n（如需外部文件或命令结果，请直接以 <tool_call> 标签开头回复。）`;
   blocks.push(`【当前任务】\n${cleanTailTask}`);
   const charBudget = Number(process.env.TODAY_PROMPT_CHAR_BUDGET || 0);
   const tokenBudget = Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 145000);
   const costOf = (s) => (charBudget > 0 ? String(s).length : estimateTokenCount(s));
   const budget = charBudget > 0 ? charBudget : tokenBudget;
   const head = blocks[0] || "";
-  const runBlock = allowTools ? blocks.find((b) => b.startsWith("[运行环境")) : null;
+  const runBlock = allowTools ? (blocks.find((b) => b.startsWith("[运行环境")) || blocks[0]) : null;
   const sysBlock = sysLines.length ? blocks.find((b) => b.startsWith("[系统指令]")) : null;
   const toolsBlock = allowTools ? blocks.find((b) => b.startsWith("[可用工具定义]")) : null;
   const tailTask = blocks[blocks.length - 1];
@@ -1162,8 +1166,12 @@ function todaySwitchCacheKey(model, access, cfg, uidHint = "") {
 }
 async function switchModelOptionIfNeeded(model, access, cfg, uidHint = "", signal = undefined) {
   model = String(model || "");
+  // 上游 optionId 不带网关前缀（"today/model.xxx" → "model.xxx"）；带 today/ 前缀时上游 selection 不认，导致切模型永远失败回退默认模型
+  if (model.startsWith("today/")) model = model.slice("today/".length);
   if (!model || !access) return false;
   const cacheKey = todaySwitchCacheKey(model, access, cfg, uidHint);
+  const cached = switchModelCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 5 * 60_000) return true; // 5 分钟内同账号同模型已确认切换成功，直接复用不再重复 PUT
   const headers = apiHeaders(access, cfg, { "Content-Type": "application/json" });
   const remember = () => {
     switchModelCache.set(cacheKey, { at: Date.now() });
