@@ -745,7 +745,7 @@ function buildTodayPrompt(body) {
   const tailToolBoost = allowTools ? "\n\n[输出格式最后提醒：若以上任务需要读取文件或执行命令等外部信息，请直接以 <tool_call>{\"name\":\"工具名\",\"arguments\":{...}}</tool_call> 标签作为回复第一行，工具名从可用工具列表中选取，不要用自然语言描述你将要做什么。]" : "";
   blocks.push(`【当前任务】\n${cleanTailTask}${tailToolBoost}`);
   const charBudget = Number(process.env.TODAY_PROMPT_CHAR_BUDGET || 0);
-  const tokenBudget = Number(process.env.TODAY_TOOL_PROMPT_TOKEN_BUDGET || (allowTools ? 180000 : Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 190000)));
+  const tokenBudget = Number(process.env.TODAY_TOOL_PROMPT_TOKEN_BUDGET || (allowTools ? 185000 : Number(process.env.TODAY_PROMPT_TOKEN_BUDGET || 195000)));
   const costOf = (s) => (charBudget > 0 ? String(s).length : estimateTokenCount(s));
   const budget = charBudget > 0 ? charBudget : tokenBudget;
   const head = blocks[0] || "";
@@ -2233,7 +2233,7 @@ function toProviderModels(list) {
       reasoning: false,
       temperature: true,
       tool_call: true,
-      limit: { context: Number(process.env.TODAY_REPORTED_CONTEXT_WINDOW || 190000), output: Number(m.output) > 0 ? Number(m.output) : 32768 },
+      limit: { context: Number(process.env.TODAY_REPORTED_CONTEXT_WINDOW || 200000), output: Number(m.output) > 0 ? Number(m.output) : 32768 },
       cost: { input: 0, output: 0 },
       modalities: { input: ["text"], output: ["text"] },
       options: {},
